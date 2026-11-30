@@ -1,14 +1,14 @@
 # MacLab Kiri
 
-MacLab Kiri is a fork of [Kiri](https://github.com/libracoder/kiri) for running large network labs on a single Apple Silicon Mac.
+MacLab Kiri is a modified version of [Kiri](https://github.com/libracoder/kiri) for running large network labs on a single Apple Silicon Mac.
 
 Instead of one heavy vendor VM per router, each router is a lightweight container, and they all share one small Linux VM.
 
 Tested to 350 CapeOS routers and 600 FRR routers on a Mac Studio (M4 Max, 36 GiB).
 
-This is an unofficial fork, not affiliated with or endorsed by the Kiri project (Canestack Labs). It is based on [Kiri v0.2.2](https://github.com/libracoder/kiri/tree/686bffa5f38ba6ecc3d086c36ec7148cd7fb976a).
+This is an unofficial modified version, not affiliated with or endorsed by the Kiri project (Canestack Labs). It is based on [Kiri v0.2.2](https://github.com/libracoder/kiri/tree/686bffa5f38ba6ecc3d086c36ec7148cd7fb976a).
 
-## What the fork adds
+## What the modifications add
 
 - Router-to-router links are direct virtual cables instead of bridges, so a link failure looks like a real one to both ends
 - Per-link MTU, including jumbo frames for VXLAN/EVPN underlays
@@ -65,7 +65,7 @@ The FRR lab is based on [Netlab's extra-large fabric](https://github.com/ipspace
 
 - This repo is the container engine only. The Containerlab integration and CapeOS image used for testing are not included.
 - Only the headless lab setup on Apple Silicon is tested.
-- Don't use upstream Kiri's updater on this fork.
+- Don't use upstream Kiri's updater with MacLab Kiri.
 - No router images are included. Juniper cRPD works on ARM64 if you bring your own licensed image.
 - LLDP and LACP are sometimes slow to come up at startup.
 - CapeOS at scale is tested with the Cisco-style CLI and OSPFv2/BGP only. The Arista-style CLI and EVPN have been tested in small labs, not at scale.
