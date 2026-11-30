@@ -57,7 +57,7 @@ Tested on a Mac Studio (M4 Max, 36 GiB, 6 vCPUs given to the VM) with real routi
 | 350 CapeOS (Cisco-style CLI) | OSPFv2, eBGP, LLDP | 350 | 24.5 GiB | about 61 MiB |
 | 600 FRR, no CapeOS | OSPFv2, eBGP, EVPN/VXLAN | 2,968 | 24.9 GiB | about 37 MiB |
 
-CapeOS routers use the default full profile, configured through the CapeOS CLI. Of the 61 MiB per router, about 21 MiB is CapeOS and 38 MiB is FRR. At 350 routers all 700 OSPF adjacencies and 700 BGP sessions came up, every router learned every remote route, and every router's CLI answered.
+CapeOS routers run CapeOS 0.11.2 with local performance patches, using the default full profile and configured through the CapeOS CLI. Of the 61 MiB per router, about 21 MiB is CapeOS and 38 MiB is FRR. At 350 routers all 700 OSPF adjacencies and 700 BGP sessions came up, every router learned every remote route, and every router's CLI answered.
 
 The FRR lab is based on [Netlab's extra-large fabric](https://github.com/ipspace/netlab/blob/fa35bd0c90d4348a7d9ce0e104c80a4a33dd472d/tests/platform-integration/large/x-large-fabric.yml), scaled out with more leaf pods. At 600 routers all BGP, EVPN and OSPF sessions came up and all 1,168 sampled paths forwarded traffic.
 
