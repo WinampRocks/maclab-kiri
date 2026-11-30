@@ -1,0 +1,6 @@
+CapeOS
+Copyright 2026 David Henderson
+
+This product is licensed under the Apache License, Version 2.0.
+CapeOS images bundle FRRouting (GPL-2.0-or-later) as a separate program; its source is
+available from the FRRouting project.

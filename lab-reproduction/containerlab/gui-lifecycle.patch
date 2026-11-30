@@ -1,0 +1,44 @@
+diff --git a/labruntime/kiri/runtime.go b/labruntime/kiri/runtime.go
+index 6489bed..b478efe 100644
+--- a/labruntime/kiri/runtime.go
++++ b/labruntime/kiri/runtime.go
+@@ -567,7 +567,8 @@ func nodeFromInspection(c container.InspectResponse, status, lab string) (clabla
+ 
+ func (r *Runtime) state(ctx context.Context, lab string, s snapshot) (*clablabruntime.LabState, error) {
+ 	if !s.labExists(lab) {
+-		return nil, fmt.Errorf("Kiri lab %q does not exist", lab)
++		// Use the standard lab-runtime not-found contract for an undeployed topology.
++		return nil, fmt.Errorf("Kiri lab %q was not found", lab)
+ 	}
+ 	out := &clablabruntime.LabState{Name: lab, State: "partial"}
+ 	cs := s.labContainers(lab)
+diff --git a/labruntime/kiri/runtime_test.go b/labruntime/kiri/runtime_test.go
+index 02a0105..2f43977 100644
+--- a/labruntime/kiri/runtime_test.go
++++ b/labruntime/kiri/runtime_test.go
+@@ -224,6 +224,25 @@ func (f *fakeEngine) ContainerExecInspect(context.Context, string) (container.Ex
+ 	return container.ExecInspect{ExitCode: 7}, nil
+ }
+ 
++func TestInspectUndeployedLabNotFound(t *testing.T) {
++	ctx := context.Background()
++	f := newFake()
++	r := &Runtime{api: f, timeout: time.Second}
++	req := clablabruntime.InspectRequest{Name: "not-deployed"}
++	exists, err := r.LabExists(ctx, req)
++	if exists || err != nil {
++		t.Fatalf("unexpected existence result: %v, %v", exists, err)
++	}
++	state, err := r.Inspect(ctx, req)
++	if state != nil || err == nil || !strings.Contains(err.Error(), "was not found") {
++		t.Fatalf("unexpected missing-lab result: %+v, %v", state, err)
++	}
++	f.wrongEngine = true
++	if _, err := r.Inspect(ctx, req); err == nil || strings.Contains(err.Error(), "was not found") {
++		t.Fatalf("engine error must not be reported as an absent lab: %v", err)
++	}
++}
++
+ func TestLifecycleAndExecOwnedResources(t *testing.T) {
+ 	ctx := context.Background()
+ 	f := newFake()

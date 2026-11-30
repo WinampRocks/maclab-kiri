@@ -1,0 +1,522 @@
+diff --git a/cmd/server/main.go b/cmd/server/main.go
+index 0317d29..1769d15 100644
+--- a/cmd/server/main.go
++++ b/cmd/server/main.go
+@@ -6,6 +6,7 @@ import (
+ 	"errors"
+ 	"flag"
+ 	"fmt"
++	"net"
+ 	"net/http"
+ 	"os"
+ 	"os/signal"
+@@ -25,6 +26,7 @@ import (
+ 	"github.com/srl-labs/clab-api-server/internal/kube"
+ 	"github.com/srl-labs/clab-api-server/internal/templates"
+ 	"github.com/srl-labs/clab-api-server/internal/tlsconfig"
++	_ "github.com/srl-labs/containerlab/labruntime/kiri"
+ )
+ 
+ // --- Version Info ---
+@@ -119,7 +121,7 @@ func main() {
+ 	api.SetClabService(clabService)
+ 	log.Infof("Containerlab service initialized with runtime: %s", config.AppConfig.ClabRuntime)
+ 
+-	if config.AppConfig.IsLabRuntime() {
++	if config.AppConfig.ClabRuntime == config.RuntimeC9s {
+ 		if err := initLabRuntime(clabService); err != nil {
+ 			log.Fatalf("Refusing to start with CLAB_RUNTIME=%s: %v", config.AppConfig.ClabRuntime, err)
+ 		}
+@@ -212,7 +214,7 @@ func main() {
+ 	})
+ 
+ 	// --- Prepare Server Configuration ---
+-	listenAddr := fmt.Sprintf(":%s", config.AppConfig.APIPort)
++	listenAddr := net.JoinHostPort(config.AppConfig.APIListenHost, config.AppConfig.APIPort)
+ 	serverBaseURL := fmt.Sprintf("http://localhost:%s", config.AppConfig.APIPort)
+ 	if config.AppConfig.TLSEnable {
+ 		serverBaseURL = fmt.Sprintf("https://localhost:%s", config.AppConfig.APIPort)
+diff --git a/go.mod b/go.mod
+index 1400d5c..173531b 100644
+--- a/go.mod
++++ b/go.mod
+@@ -2,10 +2,14 @@ module github.com/srl-labs/clab-api-server
+ 
+ go 1.27.4
+ 
++// Use the patched Containerlab runtime.
++replace github.com/srl-labs/containerlab => ../containerlab
++
+ require (
+ 	github.com/charmbracelet/log v1.0.0
+ 	github.com/containernetworking/plugins v1.10.0
+ 	github.com/creack/pty v1.1.24
++	github.com/docker/docker v28.5.2+incompatible
+ 	github.com/florianl/go-tc v0.4.8
+ 	github.com/fsnotify/fsnotify v1.10.1
+ 	github.com/gin-gonic/gin v1.12.0
+@@ -70,7 +74,7 @@ require (
+ 	github.com/charmbracelet/x/cellbuf v0.0.15 // indirect
+ 	github.com/charmbracelet/x/term v0.2.2 // indirect
+ 	github.com/chzyer/readline v1.5.1 // indirect
+-	github.com/clabernetes/clabernetes v0.11.0 // indirect
++	github.com/clabernetes/clabernetes v0.12.0 // indirect
+ 	github.com/clipperhouse/displaywidth v0.11.0 // indirect
+ 	github.com/clipperhouse/uax29/v2 v2.7.0 // indirect
+ 	github.com/cloudflare/circl v1.6.5 // indirect
+@@ -92,7 +96,6 @@ require (
+ 	github.com/disiqueira/gotree/v3 v3.0.2 // indirect
+ 	github.com/distribution/reference v0.6.0 // indirect
+ 	github.com/docker/distribution v2.8.3+incompatible // indirect
+-	github.com/docker/docker v28.5.2+incompatible // indirect
+ 	github.com/docker/docker-credential-helpers v0.9.13 // indirect
+ 	github.com/docker/go-connections v0.8.2 // indirect
+ 	github.com/docker/go-units v0.5.0 // indirect
+@@ -218,6 +221,7 @@ require (
+ 	github.com/pkg/errors v0.9.1 // indirect
+ 	github.com/pkg/sftp v1.13.13 // indirect
+ 	github.com/planetscale/vtprotobuf v0.6.1-0.20240319094008-0393e58bdf10 // indirect
++	github.com/pmezard/go-difflib v1.0.1-0.20181226105442-5d4384ee4fb2 // indirect
+ 	github.com/pmorjan/kmod v1.1.1 // indirect
+ 	github.com/power-devops/perfstat v0.0.0-20260916203055-22a1a467d9f0 // indirect
+ 	github.com/proglottis/gpgme v0.1.6 // indirect
+diff --git a/go.sum b/go.sum
+index ea38169..5f74354 100644
+--- a/go.sum
++++ b/go.sum
+@@ -94,6 +94,8 @@ github.com/cilium/ebpf v0.22.0 h1:v2ktp0roffpMOj2MMf3idtCQZOsAoC4BJbAJN+ke2bY=
+ github.com/cilium/ebpf v0.22.0/go.mod h1:CDzZbe2hC5JjlDC+CY3KFCzlYwN4gbxppYM+Z10bQt4=
+ github.com/clabernetes/clabernetes v0.11.0 h1:ey9dZiuWdGFYhVmvXkzj37/uHSBXzcZiioVGLtCuuoQ=
+ github.com/clabernetes/clabernetes v0.11.0/go.mod h1:PSBDcUg3WVJyIteRUzlYKPSaCwk3Jmd5XEqD4cTLPtQ=
++github.com/clabernetes/clabernetes v0.12.0 h1:hsTlBrDcJQgwgoTNBAMvd8AiF2ZU8xt6KvULS8zDDF4=
++github.com/clabernetes/clabernetes v0.12.0/go.mod h1:T5QZ/5hPrhDkPa2lNIH2aiC9PztpCmxfhZdbLedINJA=
+ github.com/clipperhouse/displaywidth v0.11.0 h1:lBc6kY44VFw+TDx4I8opi/EtL9m20WSEFgwIwO+UVM8=
+ github.com/clipperhouse/displaywidth v0.11.0/go.mod h1:bkrFNkf81G8HyVqmKGxsPufD3JhNl3dSqnGhOoSD/o0=
+ github.com/clipperhouse/uax29/v2 v2.7.0 h1:+gs4oBZ2gPfVrKPthwbMzWZDaAFPGYK72F0NJv2v7Vk=
+diff --git a/internal/api/terminal_handlers.go b/internal/api/terminal_handlers.go
+index 975c52d..561d9b9 100644
+--- a/internal/api/terminal_handlers.go
++++ b/internal/api/terminal_handlers.go
+@@ -163,7 +163,23 @@ func RequestTerminalSessionHandler(c *gin.Context) {
+ 		TelnetPort:    req.TelnetPort,
+ 		Resumable:     req.Resumable,
+ 	}
+-	if clab.IsLabRuntime() {
++	if config.AppConfig.ClabRuntime == config.RuntimeKiri {
++		// The official SSH and exec terminal routes already work via the Kiri
++		// Engine API and the lab management network. Do not use a Kubernetes port-forward.
++		sessionOpts.Runtime = config.RuntimeDocker
++		if req.Protocol == models.TerminalProtocolSSH {
++			if _, err := svc.SetKiriGUIManagement(ctx, labName, true); err != nil {
++				c.JSON(http.StatusInternalServerError, models.ErrorResponse{Error: err.Error()})
++				return
++			}
++		}
++		// The generic lab-runtime ID is synthetic; Docker exec needs the actual Kiri container name.
++		sessionOpts.ContainerID = strings.TrimSpace(containerInfo.Container)
++		if sessionOpts.ContainerID == "" {
++			c.JSON(http.StatusInternalServerError, models.ErrorResponse{Error: "Kiri runtime did not report the backing container"})
++			return
++		}
++	} else if clab.IsLabRuntime() {
+ 		labRuntimeTerminalAccess(&sessionOpts, svc, username, labName, shortNodeName, &containerInfo)
+ 	}
+ 	sessionInfo, err := terminalManager.CreateSession(sessionOpts)
+diff --git a/internal/clab/kiri_management.go b/internal/clab/kiri_management.go
+new file mode 100644
+index 0000000..fddf56c
+--- /dev/null
++++ b/internal/clab/kiri_management.go
+@@ -0,0 +1,107 @@
++package clab
++
++import (
++	"context"
++	"fmt"
++	"os"
++	"strings"
++
++	"github.com/docker/docker/api/types/container"
++	"github.com/docker/docker/api/types/filters"
++	"github.com/docker/docker/api/types/network"
++	"github.com/docker/docker/api/types/system"
++	"github.com/docker/docker/client"
++	"github.com/srl-labs/clab-api-server/internal/config"
++)
++
++// kiriManagementNetwork accepts only an exact, runtime-owned management network.
++// Addressless data links, other labs and ordinary Docker networks are never selected.
++func kiriManagementNetwork(lab string, candidates []network.Summary) (*network.Summary, error) {
++	var found *network.Summary
++	for _, candidate := range candidates {
++		labels := candidate.Labels
++		if labels["containerlab"] != lab || labels["maclab.kiri.managed"] != "v1" || labels["maclab.kiri.role"] != "management" {
++			continue
++		}
++		if candidate.ID == "" || candidate.Name == "" || labels["maclab.kiri.management"] != candidate.Name || found != nil {
++			return nil, fmt.Errorf("ambiguous or unverified Kiri management network for %q", lab)
++		}
++		match := candidate
++		found = &match
++	}
++	return found, nil
++}
++
++// SetKiriGUIManagement attaches only the configured, labeled API service to the
++// requested lab management network. The API handler authenticates and authorizes
++// the lab before calling this. No host namespaces or data-plane links are used.
++// The returned boolean records whether the service was already attached.
++func (s *Service) SetKiriGUIManagement(ctx context.Context, lab string, attach bool) (bool, error) {
++	if RuntimeKind() != config.RuntimeKiri {
++		return false, nil
++	}
++	service := strings.TrimSpace(os.Getenv("KIRI_GUI_CONTAINER"))
++	if service == "" {
++		// Compatible with CLI/manual attachment and existing deployments.
++		return false, nil
++	}
++	socket := strings.TrimSpace(os.Getenv("KIRI_SOCKET"))
++	if !strings.HasPrefix(socket, "/") {
++		return false, fmt.Errorf("explicit KIRI_SOCKET is required")
++	}
++	api, err := client.NewClientWithOpts(client.WithHost("unix://"+socket), client.WithAPIVersionNegotiation())
++	if err != nil {
++		return false, err
++	}
++	defer api.Close()
++	return setKiriGUIManagement(ctx, api, service, lab, attach)
++}
++
++type kiriManagementAPI interface {
++	Info(context.Context) (system.Info, error)
++	NetworkList(context.Context, network.ListOptions) ([]network.Summary, error)
++	ContainerInspect(context.Context, string) (container.InspectResponse, error)
++	NetworkConnect(context.Context, string, string, *network.EndpointSettings) error
++	NetworkDisconnect(context.Context, string, string, bool) error
++}
++
++func setKiriGUIManagement(ctx context.Context, api kiriManagementAPI, service, lab string, attach bool) (bool, error) {
++	info, err := api.Info(ctx)
++	if err != nil {
++		return false, err
++	}
++	if info.ID != "kiri" || info.DefaultRuntime != "kiri" || info.OperatingSystem != "Kiri" {
++		return false, fmt.Errorf("refusing management attachment on a non-Kiri engine")
++	}
++	ns, err := api.NetworkList(ctx, network.ListOptions{Filters: filters.NewArgs(filters.Arg("label", "containerlab="+lab))})
++	if err != nil {
++		return false, err
++	}
++	net, err := kiriManagementNetwork(lab, ns)
++	if err != nil {
++		return false, err
++	}
++	if net == nil {
++		if attach {
++			return false, fmt.Errorf("no owned Kiri management network for %q", lab)
++		}
++		return false, nil
++	}
++	node, err := api.ContainerInspect(ctx, service)
++	if err != nil {
++		return false, err
++	}
++	if node.ContainerJSONBase == nil || node.Config == nil || node.NetworkSettings == nil || strings.TrimPrefix(node.Name, "/") != service || node.Config.Labels["maclab.role"] != "gui-api" {
++		return false, fmt.Errorf("refusing to modify an unverified GUI service")
++	}
++	_, attached := node.NetworkSettings.Networks[net.Name]
++	if attached == attach {
++		return attached, nil
++	}
++	if attach {
++		err = api.NetworkConnect(ctx, net.ID, service, &network.EndpointSettings{})
++	} else {
++		err = api.NetworkDisconnect(ctx, net.ID, service, false)
++	}
++	return attached, err
++}
+diff --git a/internal/clab/kiri_management_test.go b/internal/clab/kiri_management_test.go
+new file mode 100644
+index 0000000..0bbd4eb
+--- /dev/null
++++ b/internal/clab/kiri_management_test.go
+@@ -0,0 +1,86 @@
++package clab
++
++import (
++	"context"
++	"testing"
++
++	"github.com/docker/docker/api/types/container"
++	"github.com/docker/docker/api/types/network"
++	"github.com/docker/docker/api/types/system"
++	"github.com/stretchr/testify/require"
++)
++
++func TestKiriManagementNetworkSelectsOnlyOwnedManagement(t *testing.T) {
++	n := func(id, lab, role, marked string) network.Summary {
++		return network.Summary{ID: id, Name: id, Labels: map[string]string{"containerlab": lab, "maclab.kiri.role": role, "maclab.kiri.managed": marked, "maclab.kiri.management": id}}
++	}
++	good := n("mgmt", "ring", "management", "v1")
++	bad := []network.Summary{n("wire", "ring", "link", "v1"), n("other", "other", "management", "v1"), n("ordinary", "ring", "management", "")}
++	selected, err := kiriManagementNetwork("ring", append(bad, good))
++	require.NoError(t, err)
++	require.Equal(t, "mgmt", selected.ID)
++	selected, err = kiriManagementNetwork("ring", bad)
++	require.NoError(t, err)
++	require.Nil(t, selected)
++	_, err = kiriManagementNetwork("ring", []network.Summary{good, n("dup", "ring", "management", "v1")})
++	require.Error(t, err)
++}
++
++type fakeKiriManagement struct {
++	engine   system.Info
++	networks []network.Summary
++	node     container.InspectResponse
++	calls    []string
++}
++
++func (f *fakeKiriManagement) Info(context.Context) (system.Info, error) { return f.engine, nil }
++func (f *fakeKiriManagement) NetworkList(context.Context, network.ListOptions) ([]network.Summary, error) {
++	return f.networks, nil
++}
++func (f *fakeKiriManagement) ContainerInspect(_ context.Context, name string) (container.InspectResponse, error) {
++	f.calls = append(f.calls, "inspect:"+name)
++	return f.node, nil
++}
++func (f *fakeKiriManagement) NetworkConnect(_ context.Context, id, service string, _ *network.EndpointSettings) error {
++	f.calls = append(f.calls, "connect:"+id+":"+service)
++	f.node.NetworkSettings.Networks["ring-mgmt"] = &network.EndpointSettings{}
++	return nil
++}
++func (f *fakeKiriManagement) NetworkDisconnect(_ context.Context, id, service string, force bool) error {
++	f.calls = append(f.calls, "disconnect:"+id+":"+service)
++	delete(f.node.NetworkSettings.Networks, "ring-mgmt")
++	return nil
++}
++
++func TestKiriManagementScopedAttachAndDetach(t *testing.T) {
++	ctx := context.Background()
++	f := &fakeKiriManagement{
++		engine:   system.Info{ID: "kiri", DefaultRuntime: "kiri", OperatingSystem: "Kiri"},
++		networks: []network.Summary{{ID: "mgmt-id", Name: "ring-mgmt", Labels: map[string]string{"containerlab": "ring", "maclab.kiri.managed": "v1", "maclab.kiri.role": "management", "maclab.kiri.management": "ring-mgmt"}}, {ID: "wire-id", Name: "wire", Labels: map[string]string{"containerlab": "ring", "maclab.kiri.managed": "v1", "maclab.kiri.role": "link"}}},
++		node:     container.InspectResponse{ContainerJSONBase: &container.ContainerJSONBase{Name: "/gui"}, Config: &container.Config{Labels: map[string]string{"maclab.role": "gui-api"}}, NetworkSettings: &container.NetworkSettings{Networks: map[string]*network.EndpointSettings{"bridge": {}}}},
++	}
++	attached, err := setKiriGUIManagement(ctx, f, "gui", "ring", true)
++	require.NoError(t, err)
++	require.False(t, attached)
++	attached, err = setKiriGUIManagement(ctx, f, "gui", "ring", true)
++	require.NoError(t, err)
++	require.True(t, attached)
++	attached, err = setKiriGUIManagement(ctx, f, "gui", "ring", false)
++	require.NoError(t, err)
++	require.True(t, attached)
++	attached, err = setKiriGUIManagement(ctx, f, "gui", "ring", false)
++	require.NoError(t, err)
++	require.False(t, attached)
++	require.Equal(t, []string{"inspect:gui", "connect:mgmt-id:gui", "inspect:gui", "inspect:gui", "disconnect:mgmt-id:gui", "inspect:gui"}, f.calls)
++	require.Contains(t, f.node.NetworkSettings.Networks, "bridge")
++	f.calls = nil
++	f.engine.ID = "docker"
++	_, err = setKiriGUIManagement(ctx, f, "gui", "ring", true)
++	require.Error(t, err)
++	require.Empty(t, f.calls)
++	f.engine.ID = "kiri"
++	f.node.Config.Labels["maclab.role"] = "router"
++	_, err = setKiriGUIManagement(ctx, f, "gui", "ring", true)
++	require.Error(t, err)
++	require.Equal(t, []string{"inspect:gui"}, f.calls)
++}
+diff --git a/internal/clab/labruntime.go b/internal/clab/labruntime.go
+index ae6cd34..34d0c6e 100644
+--- a/internal/clab/labruntime.go
++++ b/internal/clab/labruntime.go
+@@ -48,7 +48,7 @@ func RuntimeKind() string {
+ // IsLabRuntime reports whether labs run on a lab runtime (c9s) instead of a local
+ // container runtime.
+ func IsLabRuntime() bool {
+-	return RuntimeKind() == config.RuntimeC9s
++	return RuntimeKind() == config.RuntimeC9s || RuntimeKind() == config.RuntimeKiri
+ }
+ 
+ // RequireContainerRuntime returns an UnsupportedByLabRuntimeError when the server runs a
+@@ -176,7 +176,7 @@ const LabRuntimeNoTopologyCR = false
+ 
+ // labRuntimeDeployOptions applies the server's c9s deploy settings.
+ func labRuntimeDeployOptions(deployOpts *clabcore.DeployOptions) {
+-	if !IsLabRuntime() || deployOpts == nil {
++	if RuntimeKind() != config.RuntimeC9s || deployOpts == nil {
+ 		return
+ 	}
+ 	deployOpts.SetExposeType(config.AppConfig.ClabC9sExposeType).
+@@ -188,6 +188,10 @@ func labRuntimeDeployOptions(deployOpts *clabcore.DeployOptions) {
+ // labRuntimeLabOption selects a lab by name for a lab runtime: the topology file when it
+ // still exists, renamed to the lab name, or the lab name alone.
+ func labRuntimeLabOptions(topoPath, labName string) []clabcore.ClabOption {
++	// Kiri lifecycle operates on already-owned runtime resources, not host netns.
++	if RuntimeKind() == config.RuntimeKiri {
++		return []clabcore.ClabOption{clabcore.WithLabNameOnly(labName)}
++	}
+ 	if strings.TrimSpace(topoPath) != "" && fileExists(topoPath) {
+ 		return []clabcore.ClabOption{
+ 			clabcore.WithTopoPath(topoPath, nil),
+diff --git a/internal/clab/labruntime_ops.go b/internal/clab/labruntime_ops.go
+index df7546f..3b6c4c4 100644
+--- a/internal/clab/labruntime_ops.go
++++ b/internal/clab/labruntime_ops.go
+@@ -206,7 +206,16 @@ func (s *Service) destroyWithLabRuntime(ctx context.Context, opts DestroyOptions
+ 
+ 	log.Info("Destroying lab", "username", opts.Username, "labName", labName,
+ 		"namespace", scope.Namespace, "cleanup", opts.Cleanup)
++	attached, err := s.SetKiriGUIManagement(ctx, labName, false)
++	if err != nil {
++		return fmt.Errorf("detach GUI management endpoint: %w", err)
++	}
+ 	if err := clab.Destroy(ctx, destroyOpts...); err != nil {
++		if attached {
++			if _, restoreErr := s.SetKiriGUIManagement(ctx, labName, true); restoreErr != nil {
++				log.Warn("Failed to restore GUI management attachment", "labName", labName, "error", restoreErr)
++			}
++		}
+ 		return fmt.Errorf("destroy failed: %w", err)
+ 	}
+ 	if err := s.labScoper().AfterDestroy(ctx, *scope, opts.Cleanup); err != nil {
+diff --git a/internal/clab/service.go b/internal/clab/service.go
+index dc243e8..0d701f6 100644
+--- a/internal/clab/service.go
++++ b/internal/clab/service.go
+@@ -2209,7 +2209,7 @@ func (s *Service) DisableTxOffload(ctx context.Context, opts DisableTxOffloadOpt
+ 	defer netns.Close()
+ 
+ 	// Execute the ethtool function in the container's namespace
+-	err = netns.Do(clabutils.NSEthtoolTXOff(opts.ContainerName, ifaceName))
++	err = netns.Do(clabutils.NSEthtoolTXOff(ctx, opts.ContainerName, ifaceName))
+ 	if err != nil {
+ 		return fmt.Errorf("failed to disable TX offload: %w", err)
+ 	}
+diff --git a/internal/config/config.go b/internal/config/config.go
+index 3eaa44d..68fa963 100644
+--- a/internal/config/config.go
++++ b/internal/config/config.go
+@@ -4,6 +4,7 @@ package config
+ import (
+ 	"errors"
+ 	"fmt"
++	"net"
+ 	"os"
+ 	"path/filepath"
+ 	"strings"
+@@ -16,6 +17,7 @@ import (
+ 
+ type Config struct {
+ 	APIPort                      string        `mapstructure:"API_PORT"`
++	APIListenHost                string        `mapstructure:"API_LISTEN_HOST"`
+ 	JWTSecret                    string        `mapstructure:"JWT_SECRET"`
+ 	JWTExpiration                time.Duration `mapstructure:"JWT_EXPIRATION"`  // Renamed for clarity - uses time.Duration directly
+ 	APIUserGroup                 string        `mapstructure:"API_USER_GROUP"`  // Group required for basic API login (alternative to clab_admins)
+@@ -83,6 +85,7 @@ func LoadConfig(envFilePath string) error {
+ 
+ 	// --- Set Defaults ---
+ 	viper.SetDefault("API_PORT", "8090")
++	viper.SetDefault("API_LISTEN_HOST", "")
+ 	viper.SetDefault("JWT_SECRET", "default_secret_change_me")
+ 	viper.SetDefault("JWT_EXPIRATION", "24h") // Default 24 hours, but now accepts any duration format
+ 	viper.SetDefault("API_USER_GROUP", "")
+@@ -154,6 +157,11 @@ func LoadConfig(envFilePath string) error {
+ 		return fmt.Errorf("unable to decode config into struct: %w", err)
+ 	}
+ 
++	AppConfig.APIListenHost = strings.TrimSpace(AppConfig.APIListenHost)
++	if AppConfig.APIListenHost != "" && net.ParseIP(AppConfig.APIListenHost) == nil {
++		return fmt.Errorf("API_LISTEN_HOST must be a literal IP address")
++	}
++
+ 	AppConfig.ClabLabsRoot = strings.TrimSpace(AppConfig.ClabLabsRoot)
+ 	if AppConfig.ClabLabsRoot != "" {
+ 		if strings.HasPrefix(AppConfig.ClabLabsRoot, "~") {
+diff --git a/internal/config/runtime.go b/internal/config/runtime.go
+index fe082fa..748c3d5 100644
+--- a/internal/config/runtime.go
++++ b/internal/config/runtime.go
+@@ -16,6 +16,7 @@ const (
+ 	RuntimeDocker = "docker"
+ 	RuntimePodman = "podman"
+ 	RuntimeC9s    = clablabruntime.ClabernetesRuntimeName
++	RuntimeKiri   = "kiri"
+ )
+ 
+ // normalizeRuntimeConfig validates CLAB_RUNTIME and the Kubernetes settings it uses.
+@@ -25,12 +26,16 @@ func normalizeRuntimeConfig(cfg *Config) error {
+ 		runtime = RuntimeDocker
+ 	}
+ 	switch runtime {
+-	case RuntimeDocker, RuntimePodman, RuntimeC9s:
++	case RuntimeDocker, RuntimePodman, RuntimeC9s, RuntimeKiri:
+ 	default:
+-		return fmt.Errorf("CLAB_RUNTIME %q is not supported; use %s, %s or %s",
+-			cfg.ClabRuntime, RuntimeDocker, RuntimePodman, RuntimeC9s)
++		return fmt.Errorf("CLAB_RUNTIME %q is not supported; use %s, %s, %s or %s",
++			cfg.ClabRuntime, RuntimeDocker, RuntimePodman, RuntimeC9s, RuntimeKiri)
+ 	}
+ 	cfg.ClabRuntime = runtime
++	// Never infer an engine socket for the private Kiri API endpoint.
++	if runtime == RuntimeKiri && !filepath.IsAbs(os.Getenv("KIRI_SOCKET")) {
++		return fmt.Errorf("CLAB_RUNTIME=kiri requires an explicit absolute KIRI_SOCKET")
++	}
+ 
+ 	cfg.ClabKubeconfig = strings.TrimSpace(cfg.ClabKubeconfig)
+ 	if cfg.ClabKubeconfig != "" && !filepath.IsAbs(cfg.ClabKubeconfig) {
+@@ -88,13 +93,13 @@ func normalizeRuntimeConfig(cfg *Config) error {
+ // IsLabRuntime reports whether CLAB_RUNTIME selects a lab runtime (c9s) rather than a
+ // local container runtime.
+ func (c Config) IsLabRuntime() bool {
+-	return c.ClabRuntime == RuntimeC9s
++	return c.ClabRuntime == RuntimeC9s || c.ClabRuntime == RuntimeKiri
+ }
+ 
+ // NamespaceMode reports how c9s labs are placed in namespaces: always "per-lab", every lab
+ // in its own namespace. It is empty for other runtimes.
+ func (c Config) NamespaceMode() string {
+-	if !c.IsLabRuntime() {
++	if c.ClabRuntime != RuntimeC9s {
+ 		return ""
+ 	}
+ 	return "per-lab"
+@@ -128,7 +133,7 @@ func validateNamespaceTemplate(template string) error {
+ // from the process environment. Unset settings are removed so a stale value from the
+ // server's own environment cannot select another cluster or namespace.
+ func ExportLabRuntimeEnv(cfg Config) {
+-	if !cfg.IsLabRuntime() {
++	if cfg.ClabRuntime != RuntimeC9s {
+ 		return
+ 	}
+ 	setOrUnset("CLAB_KUBECONFIG", cfg.ClabKubeconfig)
+diff --git a/internal/config/runtime_test.go b/internal/config/runtime_test.go
+index 59ba965..e2e2204 100644
+--- a/internal/config/runtime_test.go
++++ b/internal/config/runtime_test.go
+@@ -107,3 +107,24 @@ func TestScrubProcessEnvKeepsKubernetesSettings(t *testing.T) {
+ 	require.NotContains(t, removed, "CLAB_KUBECONFIG")
+ 	require.Equal(t, "/etc/kubeconfig", os.Getenv("CLAB_KUBECONFIG"))
+ }
++
++func TestKiriRuntimeRequiresExplicitSocketAndNoKubeNamespace(t *testing.T) {
++	t.Setenv("KIRI_SOCKET", "")
++	require.Error(t, loadTestEnv(t, "CLAB_RUNTIME=kiri\n"))
++	t.Setenv("KIRI_SOCKET", "/var/run/docker.sock")
++	require.NoError(t, loadTestEnv(t, "CLAB_RUNTIME=kiri\n"))
++	require.Equal(t, RuntimeKiri, AppConfig.ClabRuntime)
++	require.True(t, AppConfig.IsLabRuntime())
++	require.Empty(t, AppConfig.NamespaceMode())
++	t.Setenv("CLAB_KUBECONFIG", "/untouched")
++	ExportLabRuntimeEnv(AppConfig)
++	require.Equal(t, "/untouched", os.Getenv("CLAB_KUBECONFIG"))
++}
++
++func TestAPIListenHostRequiresLiteralIP(t *testing.T) {
++	require.NoError(t, loadTestEnv(t, "API_LISTEN_HOST=127.0.0.1\n"))
++	require.Equal(t, "127.0.0.1", AppConfig.APIListenHost)
++	require.Error(t, loadTestEnv(t, "API_LISTEN_HOST=localhost:8091\n"))
++	require.NoError(t, loadTestEnv(t, "API_LISTEN_HOST=\n"))
++	require.Empty(t, AppConfig.APIListenHost)
++}

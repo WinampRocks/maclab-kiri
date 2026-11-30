@@ -1,0 +1,13 @@
+FROM debian:bookworm-slim
+ARG FRR_VERSION=10.7.1-0~deb12u1
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update -qq && apt-get install -y --no-install-recommends ca-certificates curl && \
+    curl -fsSL https://deb.frrouting.org/frr/keys.gpg -o /usr/share/keyrings/frrouting.gpg && \
+    echo 'deb [signed-by=/usr/share/keyrings/frrouting.gpg] https://deb.frrouting.org/frr bookworm frr-stable' > /etc/apt/sources.list.d/frr.list && \
+    apt-get update -qq && apt-get install -y --no-install-recommends \
+      frr=$FRR_VERSION frr-pythontools=$FRR_VERSION iproute2 iputils-ping iputils-tracepath tcpdump procps ethtool lldpd && \
+    rm -rf /var/lib/apt/lists/*
+COPY sysctl-verify.sh /usr/local/sbin/sysctl
+COPY start-fabric.sh /usr/local/bin/start-netlab-fabric
+RUN chmod 755 /usr/local/sbin/sysctl /usr/local/bin/start-netlab-fabric
+ENTRYPOINT ["/usr/local/bin/start-netlab-fabric"]

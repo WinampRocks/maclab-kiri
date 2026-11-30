@@ -1,0 +1,2258 @@
+diff --git a/docs/lab-contract.md b/docs/lab-contract.md
+index 0c9390c..144df8b 100644
+--- a/docs/lab-contract.md
++++ b/docs/lab-contract.md
+@@ -726,3 +726,17 @@ From the release after 0.10.0:
+ ## Readiness
+ - When the node is ready it creates `/run/capeos/ready` and prints `READY` on the console.
+   By then startup-config has been pushed into FRR (or an error was logged).
++
++
++## Optional FRR profiles
++
++`CAPEOS_FRR_PROFILE=full` (or unset) leaves daemon startup unchanged.
++`CAPEOS_FRR_PROFILE=ospfv2` is an opt-in profile for Bolt IPv4 OSPF routers only; it
++leaves BGP, OSPFv3 and BFD daemons stopped. Do not use this profile with topologies
++that need those services or configure them interactively; select the full profile
++when those features are needed. This is a targeted profile, not
++a general replacement for full CapeOS feature coverage. Invalid values fail early.
++
++`CAPEOS_FRR_PROFILE=bgp` is an opt-in BGP and static routing profile. It leaves OSPFv2, OSPFv3 and BFD stopped; choose `full` when any omitted protocol is needed. `CAPEOS_FRR_PROFILE=ospfv2-bgp` retains both OSPFv2 and BGP, omitting only OSPFv3 and BFD. All lean profiles skip monitoring only their explicitly disabled protocols. Full/default routing-event monitoring and monitoring for enabled protocols are unchanged.
++
++The Bolt background reconciler defers construction of unused CLI mode trees and releases the one-shot parser after loading configuration. Interactive CLI and the Pulse/Beacon parser paths remain eager; the configuration and command model are unchanged.
+diff --git a/image/entrypoint.sh b/image/entrypoint.sh
+index 6ef21f9..da1c326 100755
+--- a/image/entrypoint.sh
++++ b/image/entrypoint.sh
+@@ -6,6 +6,17 @@ mark() { awk -v a="$t0" -v b="$(date +%s.%N)" 'BEGIN { printf "%.1f", b - a }';
+ user="${CAPEOS_USER:-admin}"
+ pass="${CAPEOS_PASSWORD:-capeos-lab}"
+ 
++# The default remains the full CapeOS routing feature set. A topology may opt into
++# a smaller protocol-specific profile when its omitted protocols are not needed.
++frr_profile="${CAPEOS_FRR_PROFILE:-full}"
++case "$frr_profile" in
++    full|ospfv2|bgp|ospfv2-bgp|adaptive) ;;
++    *) echo "capeos: unsupported CAPEOS_FRR_PROFILE: $frr_profile (expected full, ospfv2, bgp, ospfv2-bgp, or adaptive)" >&2; exit 2 ;;
++esac
++if [ "$frr_profile" != full ] && { [ "${CAPEOS_DIALECT:-bolt}" != bolt ] || [ "${CAPEOS_PLATFORM:-router}" != router ]; }; then
++    echo "capeos: $frr_profile profile is currently limited to Bolt routers" >&2; exit 2
++fi
++
+ mkdir -p /flash /run/sshd /mnt
+ [ -e /mnt/flash ] || ln -s /flash /mnt/flash          # the flash path Pulse clients use (P-007)
+ rm -rf /run/capeos && mkdir -p /run/capeos/state   # a restart loses running-config, like a reboot
+@@ -51,6 +62,13 @@ t_ports=$(mark)
+ # Routing daemons, then the reconciler that keeps them in step with running-config.
+ printf 'frr defaults traditional\nservice integrated-vtysh-config\n' > /etc/frr/frr.conf
+ chown frr:frr /etc/frr/frr.conf
++# Keep zebra, staticd, mgmtd and their existing options unchanged.
++case "$frr_profile" in
++    ospfv2) sed -i -E 's/^(bgpd|ospf6d|bfdd)=yes$/\1=no/' /etc/frr/daemons ;;
++    bgp) sed -i -E 's/^(ospfd|ospf6d|bfdd)=yes$/\1=no/' /etc/frr/daemons ;;
++    ospfv2-bgp) sed -i -E 's/^(ospf6d|bfdd)=yes$/\1=no/' /etc/frr/daemons ;;
++    adaptive) sed -i -E 's/^(ospfd|bgpd|ospf6d|bfdd)=yes$/\1=no/' /etc/frr/daemons ;;
++esac
+ /usr/lib/frr/frrinit.sh start >/dev/null
+ # capeosd hands the lab account to the command API server it may start (Pulse, P-010).
+ CAPEOS_USER="$user" CAPEOS_PASSWORD="$pass" /usr/local/sbin/capeosd >>/run/capeos/capeosd.log 2>&1 &
+diff --git a/src/capeos/backend/frr_event_socket.py b/src/capeos/backend/frr_event_socket.py
+new file mode 100644
+index 0000000..2fd2a90
+--- /dev/null
++++ b/src/capeos/backend/frr_event_socket.py
+@@ -0,0 +1,64 @@
++"""Optional fast transport for CapeOS's fixed read-only FRR event snapshots.
++
++The local daemon uses the same Unix VTY command/response framing as FRR's
++vtysh. This module deliberately does not provide a general command interface:
++only the exact existing OSPF and BGP event-monitor queries below are accepted.
++BFD remains on the original vtysh path. Failures,
++unknown commands, and unexpected replies use the original vtysh path.
++"""
++from __future__ import annotations
++
++import json
++import socket
++import time
++from pathlib import Path
++from typing import Any
++
++EVENT_DAEMONS = {
++    "show ip ospf vrf all neighbor json": "ospfd",
++    "show ipv6 ospf6 neighbor json": "ospf6d",
++    "show bgp vrf all summary json": "bgpd",
++}
++FRR_RUN = Path("/var/run/frr")
++MAX_REPLY = 4 * 1024 * 1024
++TIMEOUT = 0.5
++
++
++def event_json(command: str, *, run_dir: Path = FRR_RUN) -> Any:
++    """A successful JSON object/list, or None to request the standard fallback."""
++    daemon = EVENT_DAEMONS.get(command)
++    if daemon is None:
++        return None
++    deadline = time.monotonic() + TIMEOUT
++    try:
++        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
++            conn.settimeout(TIMEOUT)
++            conn.connect(str(run_dir / f"{daemon}.vty"))
++            conn.settimeout(max(0.001, deadline - time.monotonic()))
++            conn.sendall(command.encode("ascii") + b"\x00")
++            data = bytearray()
++            marker = -1
++            while True:
++                remaining = deadline - time.monotonic()
++                if remaining <= 0:
++                    return None
++                conn.settimeout(remaining)
++                chunk = conn.recv(65536)
++                if not chunk:
++                    return None
++                start = len(data)
++                data.extend(chunk)
++                if len(data) > MAX_REPLY + 4:
++                    return None
++                if marker < 0:
++                    marker = data.find(b"\x00", start)
++                if marker < 0 or len(data) < marker + 4:
++                    continue
++                # FRR vtysh's success trailer is three NULs and CMD_SUCCESS
++                # (0). JSON never contains an unescaped NUL byte.
++                if marker > MAX_REPLY or len(data) != marker + 4 or data[marker:] != b"\x00\x00\x00\x00":
++                    return None
++                value = json.loads(data[:marker])
++                return value if isinstance(value, (dict, list)) else None
++    except (OSError, ValueError):
++        return None
+diff --git a/src/capeos/backend/frr_profile.py b/src/capeos/backend/frr_profile.py
+new file mode 100644
+index 0000000..03fba33
+--- /dev/null
++++ b/src/capeos/backend/frr_profile.py
+@@ -0,0 +1,132 @@
++"""Opt-in adaptive FRR daemon selection using FRR's installed service lifecycle."""
++from __future__ import annotations
++
++import logging
++import os
++import re
++import stat
++import subprocess
++import tempfile
++import time
++from pathlib import Path
++from typing import Callable
++
++log = logging.getLogger("capeosd")
++OPTIONAL = frozenset(("ospfd", "bgpd", "ospf6d", "bfdd"))
++
++
++def required_daemons(rendered: str) -> frozenset[str]:
++    """Derive optional daemon requirements from the existing FRR renderer output.
++
++    Include protocol-specific interface commands even if the routing process is
++    not yet configured, and BFD clients even when all timers are defaults (no
++    explicit FRR bfd profile is then rendered).
++    """
++    wanted: set[str] = set()
++    for line in rendered.splitlines():
++        words = line.split()
++        if not words:
++            continue
++        if words[:2] == ["router", "ospf"] or words[:2] == ["ip", "ospf"]:
++            wanted.add("ospfd")
++        if words[:2] == ["router", "ospf6"] or words[:2] == ["ipv6", "ospf6"]:
++            wanted.add("ospf6d")
++        if words[:2] == ["router", "bgp"]:
++            wanted.add("bgpd")
++        if (words == ["bfd"] or words[:3] in (["ip", "ospf", "bfd"], ["ipv6", "ospf6", "bfd"])
++                or (len(words) >= 3 and words[0] == "neighbor" and words[2] == "bfd")):
++            wanted.add("bfdd")
++    return frozenset(wanted)
++
++
++def daemon_flags(text: str, wanted: frozenset[str]) -> tuple[frozenset[str], str]:
++    """Change exactly the four optional daemon flags, preserving everything else."""
++    if not wanted <= OPTIONAL:
++        raise ValueError("unknown optional FRR daemon")
++    current = set()
++    for name in sorted(OPTIONAL):
++        pattern = re.compile(rf"^{name}=(yes|no)$", re.MULTILINE)
++        matches = pattern.findall(text)
++        if len(matches) != 1:
++            raise ValueError(f"expected exactly one {name} flag in FRR daemons file")
++        if matches[0] == "yes":
++            current.add(name)
++        text = pattern.sub(f"{name}={'yes' if name in wanted else 'no'}", text)
++    return frozenset(current), text
++
++
++def run_service(args: list[str]) -> subprocess.CompletedProcess:
++    # FRR's replacement supervisor may inherit stdout/stderr. Captured pipes
++    # would stay open past the service script's exit; inherit capeosd's existing
++    # log instead, and let the caller verify live processes and FRR config.
++    return subprocess.run(args, check=False, timeout=30)
++
++
++class AdaptiveFRR:
++    """Manage the node's optional processes without restarting enabled peers."""
++    def __init__(self, path: Path, run: Callable = run_service, *,
++                 service: str = "/usr/lib/frr/frrinit.sh", probe: Callable | None = None,
++                 wait_seconds: float = 5.0) -> None:
++        self.path, self.run, self.service = Path(path), run, service
++        self.probe = probe or self.running
++        self.wait_seconds = wait_seconds
++        self.enabled = frozenset(self.probe())
++
++    @staticmethod
++    def running() -> frozenset[str]:
++        active = set()
++        for daemon in OPTIONAL:
++            try:
++                pid = int((Path("/run/frr") / f"{daemon}.pid").read_text().strip())
++                if pid > 0 and Path(f"/proc/{pid}/comm").read_text().strip() == daemon:
++                    active.add(daemon)
++            except (OSError, ValueError):
++                continue
++        return frozenset(active)
++
++    def _write(self, data: str) -> None:
++        metadata = self.path.stat()
++        fd, name = tempfile.mkstemp(prefix=".capeos-daemons-", dir=self.path.parent)
++        tmp = Path(name)
++        try:
++            with os.fdopen(fd, "w") as stream:
++                stream.write(data)
++            actual = tmp.stat()
++            if (actual.st_uid, actual.st_gid) != (metadata.st_uid, metadata.st_gid):
++                os.chown(tmp, metadata.st_uid, metadata.st_gid)
++            os.chmod(tmp, stat.S_IMODE(metadata.st_mode))
++            tmp.replace(self.path)
++        finally:
++            tmp.unlink(missing_ok=True)
++
++    def set_enabled(self, wanted: frozenset[str]) -> bool:
++        """Reconcile optional daemon flags and verify actual node-local processes.
++
++        FRR's reload restarts the supervisor, not the retained routing daemons.
++        The caller applies the rendered FRR config separately and checks its
++        result, because the service script itself can mask a reload-tool error.
++        """
++        try:
++            current, data = daemon_flags(self.path.read_text(), wanted)
++            self.enabled = frozenset(self.probe())
++            if current == wanted and self.enabled == wanted:
++                return True
++            if current != wanted:
++                self._write(data)
++            result = self.run([self.service, "reload"])
++            end = time.monotonic() + self.wait_seconds
++            self.enabled = frozenset(self.probe())
++            while self.enabled != wanted and time.monotonic() < end:
++                time.sleep(0.1)
++                self.enabled = frozenset(self.probe())
++            output = (result.stdout or "") + (result.stderr or "")
++            if (result.returncode or self.enabled != wanted or "Failure to communicate" in output
++                    or "processing failure" in output):
++                log.error("FRR optional daemon reload failed: wanted %s, active %s, exit %s: %s",
++                          sorted(wanted), sorted(self.enabled), result.returncode, output.strip()[-1000:])
++                return False
++            return True
++        except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
++            self.enabled = frozenset(self.probe())
++            log.error("FRR optional daemon selection failed: %s", exc)
++            return False
+diff --git a/src/capeos/cli/session.py b/src/capeos/cli/session.py
+index 2983125..655f3c8 100644
+--- a/src/capeos/cli/session.py
++++ b/src/capeos/cli/session.py
+@@ -7,6 +7,7 @@ wording, help layout and renderers through the ``Dialect`` protocol below.
+ from __future__ import annotations
+ 
+ import re
++from collections.abc import Mapping
+ from dataclasses import dataclass, field
+ from typing import Any, Callable, Protocol
+ 
+@@ -35,7 +36,7 @@ class Dialect(Protocol):
+     name: str
+     pipeable: frozenset[str]
+ 
+-    def build_modes(self, session: "Session") -> dict[str, ModeSpec]: ...
++    def build_modes(self, session: "Session") -> Mapping[str, ModeSpec]: ...
+     def prompt(self, session: "Session") -> str: ...
+     def format_error(self, kind: str, *, prompt: str, line: str, pos: int) -> str: ...
+     def format_help(self, result: grammar.HelpResult, *, prompt: str, line: str) -> str: ...
+@@ -52,7 +53,7 @@ def _no_ask(prompt: str, echo: bool) -> str:
+ class Session:
+     def __init__(self, dialect: Dialect, device: Device, *, store: Store | None = None,
+                  identity: Identity | None = None, ask: Ask | None = None,
+-                 privileged: bool = True, live: Live | None = None) -> None:
++                 privileged: bool = True, live: Live | None = None, lazy_modes: bool = False) -> None:
+         self.dialect = dialect
+         self.live = live or Live()
+         self.device = device
+@@ -84,6 +85,7 @@ class Session:
+         self.json_served = False
+         self.via_exec = False           # the last command resolved through the exec fallback
+         self.stack: list[Frame] = [Frame("exec" if privileged else "user")]
++        self.lazy_modes = lazy_modes
+         self.modes = dialect.build_modes(self)
+ 
+     # ----- command history ------------------------------------------------------------
+diff --git a/src/capeos/daemon.py b/src/capeos/daemon.py
+index c561a2b..955a0db 100644
+--- a/src/capeos/daemon.py
++++ b/src/capeos/daemon.py
+@@ -46,7 +46,9 @@ class Reconciler(Layer2Steps):
+         self.sys_net = sys_net
+         self.apply = apply
+         self.last_frr: str | None = None
++        self.adaptive_frr = None                 # opt-in, initialized on first applied config
+         self.last_lldp: list[str] | None = None
++        self._lldp_probe: dict | None = None   # bounded startup-only TX check
+         self.applied_secrets: dict[str, str] = {}
+         self._vrf_supported: bool | None = None
+         self._proc_dir: Path | None = None
+@@ -119,10 +121,18 @@ class Reconciler(Layer2Steps):
+         device.add_ports(ports, admin_up=self.dialect.default_admin_up(ports))
+         if self.dialect.name == "pulse":
+             self.dialect.prepare_device(device)   # switch defaults, routing off (P-012, P-014)
+-        session = Session(self.dialect, device)
+-        for line, err in session.load_config(text):
+-            log.warning("running-config line rejected: %s: %s", line.strip(), err.strip())
+-        return device
++        one_shot = self.dialect.name == "bolt"
++        session = Session(self.dialect, device, lazy_modes=one_shot)
++        try:
++            for line, err in session.load_config(text):
++                log.warning("running-config line rejected: %s: %s", line.strip(), err.strip())
++            return device
++        finally:
++            if one_shot:
++                # The grammar's validators and factories close over their session.
++                # The daemon discards this parser, so drop its trees now rather than
++                # retaining those cycles until a later cyclic-GC pass.
++                session.modes = {}
+ 
+     def loopbacks(self, device: Device) -> None:
+         wanted = frr.loopback_devices(device, self.dialect)
+@@ -277,16 +287,36 @@ class Reconciler(Layer2Steps):
+         log.info("IPv%s fallback table now serves only the node's own traffic (D-0054)", family)
+ 
+     def _management_default(self, family: str) -> None:
+-        res = run(["ip", "-j", f"-{family}", "route", "show", "default", "table", "main"])
+-        try:
+-            routes = json.loads(res.stdout or "[]")
+-        except ValueError:
+-            routes = []
+         gws = getattr(self, "mgmt_gws", None)
+         if gws is None:
+             gws = self.mgmt_gws = {}
++        # Once the runtime gateway is known, a single small device-filtered
++        # snapshot covers both the main-table discovery and installed routes.
++        # Unknown or unavailable output retains the original discovery path.
++        current = None
++        if gws.get(family):
++            snapshot = run(["ip", "-j", f"-{family}", "route", "show", "table", "all", "dev", "eth0"])
++            if snapshot.returncode == 0 and not snapshot.stderr.strip():
++                try:
++                    listed = json.loads(snapshot.stdout)
++                    if isinstance(listed, list) and all(isinstance(r, dict) and isinstance(r.get("dst"), str)
++                                                        for r in listed):
++                        current = listed
++                except ValueError:
++                    pass
++        if current is None:
++            res = run(["ip", "-j", f"-{family}", "route", "show", "default", "table", "main"])
++            try:
++                routes = json.loads(res.stdout or "[]")
++            except ValueError:
++                routes = []
++        else:
++            routes = [r for r in current if r["dst"] == "default"
++                      and str(r.get("table", "main")) in ("main", "254")]
+         for r in routes:
+-            if r.get("dev") == "eth0" and r.get("gateway") and r.get("protocol", "boot") in ("boot", "kernel", "dhcp", "ra"):
++            # iproute2 omits the device from device-filtered output.
++            dev = r.get("dev", "eth0" if current is not None else None)
++            if dev == "eth0" and r.get("gateway") and r.get("protocol", "boot") in ("boot", "kernel", "dhcp", "ra"):
+                 gws[family] = r["gateway"]
+                 run(["ip", f"-{family}", "route", "del", "default", "via", r["gateway"], "dev", "eth0", "table", "main"])
+                 log.info("moved the runtime IPv%s default route via %s out of the main table", family, r["gateway"])
+@@ -298,15 +328,26 @@ class Reconciler(Layer2Steps):
+             info = next((a for link in json.loads(res.stdout or "[]") for a in link.get("addr_info", [])), None)
+         except ValueError:
+             info = None
+-        run(["ip", f"-{family}", "route", "replace", "default", "via", gw, "dev", "eth0", "table", "default"])
+-        run(["ip", f"-{family}", "route", "replace", "default", "via", gw, "dev", "eth0", "table", str(self.MGMT_TABLE)])
++        def present(table, dst, **fields):
++            # With a device filter iproute2 normally omits 'dev'. Reject any
++            # other attributes rather than assuming metric/protocol equivalence.
++            # iproute2 reports the default IPv6 route metric and preference.
++            attrs = {"metric": 1024, "pref": "medium"} if family == "6" else {}
++            wanted = {"table": table, "dst": dst, "flags": [], **attrs, **fields}
++            return wanted in (current or []) or {**wanted, "dev": "eth0"} in (current or [])
++
++        for table in ("default", str(self.MGMT_TABLE)):
++            if not present(table, "default", gateway=gw):
++                run(["ip", f"-{family}", "route", "replace", "default", "via", gw, "dev", "eth0", "table", table])
+         if info is None:
+             return
+         local = info.get("local")
+         prefixlen = info.get("prefixlen", 32 if family == "4" else 128)
+         import ipaddress
+         net = str(ipaddress.ip_interface(f"{local}/{prefixlen}").network)
+-        run(["ip", f"-{family}", "route", "replace", net, "dev", "eth0", "src", local, "table", str(self.MGMT_TABLE)])
++        scope = {"scope": "link"} if family == "4" else {}
++        if not present(str(self.MGMT_TABLE), net, prefsrc=local, **scope):
++            run(["ip", f"-{family}", "route", "replace", net, "dev", "eth0", "src", local, "table", str(self.MGMT_TABLE)])
+         # The management rule has a preference of its own: 1000 is the kernel's VRF (l3mdev)
+         # rule, which must never be removed or VRFs stop forwarding.
+         pref, table = str(self.MGMT_RULE_PREF), str(self.MGMT_TABLE)
+@@ -1052,7 +1093,9 @@ class Reconciler(Layer2Steps):
+         from capeos.events import Events
+         from capeos.live import Live
+         if self.events is None:
+-            self.events = Events(state_dir, self.sys_net, self.run_dir / "sshd.log", Live().frr_json)
++            live = Live()
++            self.events = Events(state_dir, self.sys_net, self.run_dir / "sshd.log", live.event_json,
++                                 frr_json_many=live.event_json_many)
+             # Once per boot: /run survives a container restart, so key the marker on when
+             # PID 1 (the entrypoint) started.
+             marker = self.run_dir / "restart-logged"
+@@ -1079,9 +1122,13 @@ class Reconciler(Layer2Steps):
+             return None if vrf is False else core.connected_port(device, peer, vrf, ifnames.MANAGEMENT)
+         from capeos.dialects.bolt import ospfv3 as bolt_ospfv3
+         ospf6 = bolt_ospfv3.log_settings(device, self._rid_map()) if device.ospfv3 else {}
++        profile = os.environ.get("CAPEOS_FRR_PROFILE", "full")
++        enabled = (self.adaptive_frr.enabled if self.adaptive_frr is not None else frozenset()) \
++            if profile == "adaptive" else None
+         ev.watch_routing(ospf_ids, lambda linux: ifnames.from_linux(linux) or linux,
+                          bfd_port=bfd_port, bfd_state=self.run_dir / "bfd-state.json",
+-                         ospf6=ospf6, ospf6_state=self.run_dir / "ospf6-state.json")
++                         ospf6=ospf6, ospf6_state=self.run_dir / "ospf6-state.json",
++                         frr_profile=profile, adaptive_daemons=enabled)
+         settings = bolt_system.log_settings(device)
+         size = getattr(self.dialect, "persistent_log", lambda d: None)(device)
+         if size:
+@@ -1353,6 +1400,7 @@ class Reconciler(Layer2Steps):
+                 run(["pkill", "-x", "lldpd"])
+                 log.info("stopped lldpd")
+             self.last_lldp = None
++            self._lldp_probe = None
+             return
+         commands = self.lldp_commands(device, identity_line)
+         if not running:
+@@ -1367,11 +1415,130 @@ class Reconciler(Layer2Steps):
+                 time.sleep(0.1)
+             log.info("started lldpd")
+         if commands != self.last_lldp:
+-            for c in commands:
+-                res = run(["lldpcli", *shlex.split(c)])
+-                if res.returncode != 0:
+-                    log.warning("lldpcli %s: %s", c, res.stderr.strip())
++            self._apply_lldp_commands(commands)
+             self.last_lldp = commands
++        if not running:
++            self._arm_lldp_startup_probe(device)
++
++    def _apply_lldp_commands(self, commands: list[str]) -> None:
++        """Configure the existing lldpd in one lldpcli session when possible.
++
++        The batch reader reports some errors on stderr with exit status zero,
++        so retain the original per-command path on any diagnostic. Do not
++        reinterpret a multi-line value as a sequence of configuration lines.
++        """
++        if all("\n" not in c and "\r" not in c for c in commands):
++            res = subprocess.run(["lldpcli", "-c", "/dev/stdin"], input="\n".join(commands) + "\n",
++                                 capture_output=True, text=True, check=False)
++            if res.returncode == 0 and not res.stderr.strip() and not res.stdout.strip():
++                return
++            log.warning("lldpcli batch failed; applying commands individually: %s",
++                        (res.stderr or res.stdout).strip())
++        for c in commands:
++            res = run(["lldpcli", *shlex.split(c)])
++            if res.returncode != 0:
++                log.warning("lldpcli %s: %s", c, res.stderr.strip())
++
++    def _arm_lldp_startup_probe(self, device: Device) -> None:
++        timer = device.lldp.timer or 30
++        now = time.monotonic()
++        self._lldp_probe = {"due": now + max(timer, 5), "until": now + max(60, 4 * timer + 8),
++                            "sample": None, "restarted": False, "timer": timer}
++
++    def _lldp_tx_snapshot(self, device: Device) -> dict[str, tuple[int, int]] | None:
++        """TX counters for active configured transmitting ports, with the carrier epoch.
++
++        Never infer a fault from an intentionally down, RX-only or flapping port.
++        Missing/unreadable statistics are not evidence of a stalled daemon.
++        """
++        active = {}
++        for name, intf in device.interfaces.items():
++            linux = self.dialect.linux_name(name)
++            if not intf.lldp_transmit or not linux or not linux.startswith("eth") \
++                    or "." in linux or "-" in linux or linux == "eth0" or name == self.dialect.management_port:
++                continue
++            try:
++                port = self.sys_net / linux
++                if (port / "carrier").read_text().strip() == "1":
++                    active[linux] = int((port / "carrier_changes").read_text().strip())
++            except (OSError, ValueError):
++                continue
++        if not active:
++            return {}
++        try:
++            res = subprocess.run(["lldpcli", "-f", "json0", "show", "statistics"], capture_output=True,
++                                 text=True, check=False, timeout=3)
++            if res.returncode != 0:
++                return None
++            counters = {row["name"]: int(row["tx"][0]["tx"])
++                        for block in json.loads(res.stdout).get("lldp", [])
++                        for row in block.get("interface", [])}
++        except (OSError, subprocess.TimeoutExpired, ValueError, TypeError, KeyError, IndexError, AttributeError):
++            return None
++        return {port: (epoch, counters[port]) for port, epoch in active.items() if port in counters}
++
++    def _restart_stalled_lldp(self, device: Device) -> None:
++        """One recovery attempt, using the existing service lifecycle and configuration."""
++        self._lldp_probe = None
++        run(["pkill", "-x", "lldpd"])
++        for _ in range(20):
++            if run(["pgrep", "-x", "lldpd"]).returncode != 0:
++                break
++            time.sleep(0.1)
++        else:
++            log.warning("lldpd did not stop for bounded startup recovery")
++            return
++        self.last_lldp = None
++        self.lldp(device, self.identity_line)
++        if self._lldp_probe is not None:
++            self._lldp_probe["restarted"] = True
++
++    def check_lldp_startup(self, device: Device, now: float | None = None) -> None:
++        """Transient startup guard; no LLDP subprocesses after the probe succeeds/expires.
++
++        Compare two observations separated by more than two transmit intervals.
++        Restart only if an active port's carrier epoch and TX count both stay
++        unchanged. A changing link or reset counter is rebaselined, not a fault.
++        """
++        probe = self._lldp_probe
++        if probe is None:
++            return
++        if not device.lldp.enabled:
++            self._lldp_probe = None
++            return
++        now = time.monotonic() if now is None else now
++        if now >= probe["until"]:
++            self._lldp_probe = None
++            return
++        timer = device.lldp.timer or 30
++        if timer != probe["timer"]:
++            probe.update(timer=timer, sample=None, due=now + max(timer, 5), until=now + max(60, 4 * timer + 8))
++            return
++        if now < probe["due"]:
++            return
++        current = self._lldp_tx_snapshot(device)
++        if not current:
++            probe["due"] = now + max(timer, 5)
++            probe["sample"] = None
++            return
++        previous = probe["sample"]
++        if previous is not None:
++            stable = {port for port in current if port in previous and current[port][0] == previous[port][0]}
++            stalled = sorted(port for port in stable if current[port][1] == previous[port][1])
++            if stalled:
++                self._lldp_probe = None
++                if probe["restarted"]:
++                    log.warning("LLDP startup still stalled on %s after one recovery", ", ".join(stalled))
++                else:
++                    log.warning("LLDP startup stalled on %s; restarting once", ", ".join(stalled))
++                    self._restart_stalled_lldp(device)
++                return
++            if stable == current.keys() and all(current[port][1] > previous[port][1] for port in stable):
++                self._lldp_probe = None
++                log.info("LLDP startup verified on %d transmitting ports", len(stable))
++                return
++        probe["sample"] = current
++        probe["due"] = now + max(2 * timer + 2, 10)
+ 
+     # ----- local users -------------------------------------------------------------------
+     MANAGED = "CapeOS config user"
+@@ -1514,13 +1681,7 @@ class Reconciler(Layer2Steps):
+ 
+     def publish_clients(self) -> None:
+         data = {c.ifname: c.snapshot() for c in list(self.clients.values())}
+-        try:
+-            tmp = self.run_dir / "dhcp-client.json.tmp"
+-            tmp.write_text(json.dumps(data))
+-            os.chmod(tmp, 0o644)
+-            tmp.replace(self.run_dir / "dhcp-client.json")
+-        except OSError:
+-            pass
++        self._publish("dhcp-client.json", data)
+ 
+     def dhcp_clients(self, device: Device) -> None:
+         from capeos import dhcpc
+@@ -1575,11 +1736,22 @@ class Reconciler(Layer2Steps):
+         self._publish("ra-state.json", self.ra_listener.snapshot())
+ 
+     def _publish(self, name: str, data) -> None:
++        # Preserve atomic publication and the existing mode, but don't churn
++        # the overlay filesystem for an unchanged periodically sampled state.
++        path = self.run_dir / name
++        text = json.dumps(data)
++        try:
++            import stat
++            mode = path.lstat().st_mode
++            if stat.S_ISREG(mode) and stat.S_IMODE(mode) == 0o644 and path.read_text() == text:
++                return
++        except (OSError, UnicodeError):
++            pass                    # new, deleted or damaged snapshots are republished
+         try:
+             tmp = self.run_dir / f"{name}.tmp"
+-            tmp.write_text(json.dumps(data))
++            tmp.write_text(text)
+             os.chmod(tmp, 0o644)
+-            tmp.replace(self.run_dir / name)
++            tmp.replace(path)
+         except OSError:
+             pass
+ 
+@@ -2103,13 +2275,7 @@ class Reconciler(Layer2Steps):
+         state = {"bindings": bindings, "received": counts["received"], "sent": counts["sent"],
+                  "forwarded": forwarded, "memory": memory, "expired": counts["expired"],
+                  "learned": self.learned()}
+-        try:
+-            tmp = self.run_dir / "dhcp-state.json.tmp"
+-            tmp.write_text(json.dumps(state))
+-            os.chmod(tmp, 0o644)
+-            tmp.replace(self.run_dir / "dhcp-state.json")
+-        except OSError:
+-            pass
++        self._publish("dhcp-state.json", state)
+         self.dhcp6_state()
+ 
+     def dhcp6_state(self) -> None:
+@@ -2336,16 +2502,43 @@ class Reconciler(Layer2Steps):
+         else:
+             self.ospf6_rids = {}
+             rendered = frr.render(view, self.dialect)
+-        if rendered == self.last_frr:
+-            return True
+-        self.frr_conf.write_text(rendered)
++        return self.apply_frr_config(rendered)
++
++    def apply_frr_config(self, rendered: str) -> bool:
++        wanted = None
++        if os.environ.get("CAPEOS_FRR_PROFILE", "full") == "adaptive":
++            from capeos.backend.frr_profile import AdaptiveFRR, required_daemons
++            if self.adaptive_frr is None:
++                self.adaptive_frr = AdaptiveFRR(self.frr_conf.with_name("daemons"))
++            wanted = required_daemons(rendered)
++            # Start additions using the previous integrated configuration first.
++            # Keep daemons being removed running until the new config is applied.
++            if not self.adaptive_frr.set_enabled(self.adaptive_frr.enabled | wanted):
++                return False
++        changed = rendered != self.last_frr
++        if changed:
++            self.frr_conf.write_text(rendered)
++            if not self.reload_frr_config():
++                return False
++        if wanted is not None:
++            removing = self.adaptive_frr.enabled != wanted
++            if not self.adaptive_frr.set_enabled(wanted):
++                return False
++            # The service script can mask its own frr-reload error; verify the
++            # retained config again after any optional daemon removal.
++            if removing and not self.reload_frr_config():
++                return False
++        if changed:
++            self.last_frr = rendered
++            log.info("applied configuration to FRR")
++        return True
++
++    def reload_frr_config(self) -> bool:
+         res = run([sys.executable, str(self.reload_tool), "--reload", str(self.frr_conf)])
+         output = (res.stdout or "") + (res.stderr or "")
+         if res.returncode != 0 or "Failure to communicate" in output or "processing failure" in output:
+             log.error("frr-reload failed (%s): %s", res.returncode, output.strip()[-2000:])
+             return False
+-        self.last_frr = rendered
+-        log.info("applied configuration to FRR")
+         return True
+ 
+ 
+@@ -2451,6 +2644,12 @@ def main(argv: list[str] | None = None) -> int:
+                 # The runtime may add its default routes after the first reconcile (IPv6 often
+                 # does); keep moving them out of the main table (D-0006).
+                 rec.management_default()
++                if rec._lldp_probe is not None:
++                    try:
++                        rec.check_lldp_startup(rec.device)
++                    except Exception:
++                        log.exception("LLDP startup verification failed")
++                        rec._lldp_probe = None
+             rec.acl_counters(rec.device)
+             if rec.dialect.name == "pulse":
+                 rec.qdisc_drops()           # discards (P-017 item 34); Bolt is unchanged
+diff --git a/src/capeos/dialects/bolt/__init__.py b/src/capeos/dialects/bolt/__init__.py
+index d2b01d1..422c833 100644
+--- a/src/capeos/dialects/bolt/__init__.py
++++ b/src/capeos/dialects/bolt/__init__.py
+@@ -2,6 +2,7 @@
+ 
+ from __future__ import annotations
+ 
++from collections.abc import Mapping
+ from typing import TYPE_CHECKING
+ 
+ from capeos import __version__
+@@ -41,8 +42,8 @@ class BoltDialect:
+     version = __version__             # the release line the dialect belongs to (D-0070 item 3)
+     pipeable = frozenset({"show", "do"})
+ 
+-    def build_modes(self, session: "Session") -> dict[str, "ModeSpec"]:
+-        return commands.build_modes(session)
++    def build_modes(self, session: "Session") -> Mapping[str, "ModeSpec"]:
++        return commands.build_modes(session, lazy=session.lazy_modes)
+ 
+     def prompt(self, session: "Session") -> str:
+         if session.collector is not None:
+diff --git a/src/capeos/dialects/bolt/commands.py b/src/capeos/dialects/bolt/commands.py
+index 8b70a6f..d2c6a5a 100644
+--- a/src/capeos/dialects/bolt/commands.py
++++ b/src/capeos/dialects/bolt/commands.py
+@@ -6,6 +6,7 @@ import ipaddress
+ import os
+ import re
+ import time
++from collections.abc import Callable, Mapping
+ from typing import TYPE_CHECKING
+ 
+ from capeos import secrets
+@@ -13,7 +14,7 @@ from capeos.cli.grammar import Node
+ from capeos.cli.session import ModeSpec
+ from capeos.cli.types import integer, ipv4, ipv4_mask, mask_to_prefixlen, word
+ from capeos.dialects.bolt import aaa as bolt_aaa
+-from capeos.dialects.bolt import acl, bgp, eigrp, eigrp_views, files, ifnames, ipv6, l3_options, ops, ospf_options, ospfv3, ospfv3_views, policy, portchannel, reach, render, services, statics, switching, system, views, vrf
++from capeos.dialects.bolt import acl, bgp, eigrp, files, ifnames, ipv6, l3_options, ospf_options, ospfv3, policy, portchannel, render, services, statics, switching, system, vrf
+ from capeos.dialects.bolt import lines as term_lines
+ from capeos.dialects.bolt import ntp as bolt_ntp
+ from capeos.dialects.bolt import bfd as bolt_bfd
+@@ -184,26 +185,38 @@ def a_show_bgp(s: "Session") -> str:
+ 
+ 
+ def a_show_interfaces(s: "Session", ifname: str | None = None) -> str:
++    from capeos.dialects.bolt import views
++
+     return views.interfaces(s.device, s.live.link_up, s.live.link_info, ifname)
+ 
+ 
+ def a_show_int_desc(s: "Session") -> str:
++    from capeos.dialects.bolt import views
++
+     return views.interfaces_description(s.device, s.live.link_up)
+ 
+ 
+ def a_show_arp(s: "Session") -> str:
++    from capeos.dialects.bolt import views
++
+     return views.ip_arp(s.device, s.live.neighbors(), s.live.link_info)
+ 
+ 
+ def a_show_lldp_neighbors(s: "Session") -> str:
++    from capeos.dialects.bolt import views
++
+     return views.lldp_neighbors(s.device, s.live.lldp())
+ 
+ 
+ def a_show_lldp_detail(s: "Session") -> str:
++    from capeos.dialects.bolt import views
++
+     return views.lldp_neighbors_detail(s.device, s.live.lldp())
+ 
+ 
+ def a_show_lldp_interface(s: "Session") -> str:
++    from capeos.dialects.bolt import views
++
+     return views.lldp_interfaces(s.device)
+ 
+ 
+@@ -235,6 +248,8 @@ def a_show_ipv6_interface(s: "Session", ifname: str | None = None) -> str:
+ 
+ def a_show_ipv6_route(s: "Session", vrfname: str | None = None, protocol: str | None = None,
+                       dest: str | None = None) -> str:
++    from capeos.dialects.bolt import ospfv3_views
++
+     if vrfname is not None and vrfname not in s.device.vrfs:
+         return f"% Error: VRF {vrfname} is not defined\n"
+     if dest is not None:
+@@ -297,6 +312,8 @@ def _acl_show(family: str | None):
+ 
+ 
+ def a_show_hosts(s: "Session") -> str:
++    from capeos.dialects.bolt import ops
++
+     return ops.hosts(s.device)
+ 
+ 
+@@ -318,36 +335,52 @@ def _runtime_addrs(s: "Session") -> dict:
+ 
+ 
+ def a_show_ip_interface(s: "Session", ifname: str | None = None) -> str:
++    from capeos.dialects.bolt import ops
++
+     return ops.ip_interface(s.device, s.live.link_up, s.live.link_info, ifname, _runtime_addrs(s))
+ 
+ 
+ def a_show_bgp_all_summary(s: "Session", **_: object) -> str:
++    from capeos.dialects.bolt import ops
++
+     return ops.bgp_all_summary(s.device, s.live.frr_json("show bgp ipv4 unicast summary json"))
+ 
+ 
+ def a_show_bgp_neighbors(s: "Session", addr: str | None = None, **_: object) -> str:
++    from capeos.dialects.bolt import ops
++
+     return ops.bgp_neighbors(s.device, s.live.frr_json("show bgp neighbors json"), addr,
+                              s.live.frr_json("show bgp ipv4 unicast json"))
+ 
+ 
+ def a_show_route_detail(s: "Session", prefix: str, mask: str | None = None) -> str:
++    from capeos.dialects.bolt import ops
++
+     target = f"{prefix}/{mask_to_prefixlen(mask)}" if mask else prefix
+     return ops.route_detail(s.device, s.live.frr_json(f"show ip route {target} json"), s.live.eigrp())
+ 
+ 
+ def a_show_cpu(s: "Session", **_: object) -> str:
++    from capeos.dialects.bolt import ops
++
+     return ops.processes_cpu(s.live.cpu())
+ 
+ 
+ def a_show_memory(s: "Session") -> str:
++    from capeos.dialects.bolt import ops
++
+     return ops.memory(s.live.memory())
+ 
+ 
+ def a_show_memory_stats(s: "Session") -> str:
++    from capeos.dialects.bolt import ops
++
+     return ops.memory_statistics(s.live.memory())
+ 
+ 
+ def a_dir(s: "Session", **_: object) -> str:
++    from capeos.dialects.bolt import ops
++
+     if s.store is None:
+         return "% Error: No flash storage available\n"
+     flash = s.store.flash
+@@ -829,6 +862,8 @@ def a_show_history(s: "Session", **_: object) -> str:
+ 
+ # ----- tree builders ----------------------------------------------------------------------
+ def _exec_tree(s: "Session", privileged: bool) -> Node:
++    from capeos.dialects.bolt import eigrp_views, ospfv3_views, reach
++
+     root = Node("exec")
+     root.kw("enable", "Move to privileged mode", action=a_enable)
+     root.kw("exit", "End this session", action=a_logout)
+@@ -1291,46 +1326,69 @@ def _bfd_all(on: bool):
+     return act
+ 
+ 
+-def build_modes(s: "Session") -> dict[str, ModeSpec]:
+-    return {
+-        "user": ModeSpec(_exec_tree(s, privileged=False)),
+-        "exec": ModeSpec(_exec_tree(s, privileged=True)),
+-        "config": ModeSpec(_config_tree(s)),
+-        "config-if": ModeSpec(_interface_tree(s), parent="config"),
+-        "config-if-range": ModeSpec(_interface_tree(s), parent="config"),
+-        "config-router": ModeSpec(_router_ospf_tree(s), parent="config"),
+-        ospfv3.MODE_CLASSIC: ModeSpec(ospfv3.classic_tree(_common_config, _if_existing(s)), parent="config"),
+-        ospfv3.MODE_AF: ModeSpec(ospfv3.af_tree(_common_config, _if_existing(s)), parent="config"),
+-        ospfv3.MODE_FAMILY: ModeSpec(ospfv3.family_tree(_common_config, _if_existing(s)), parent=ospfv3.MODE_AF),
+-        "config-router-bgp": ModeSpec(bgp.router_bgp_tree(s, _common_config, _if_config(s)), parent="config"),
+-        "config-router-af": ModeSpec(bgp.router_af_tree(s, _common_config), parent="config-router-bgp"),
+-        "config-route-map": ModeSpec(policy.route_map_tree(_common_config), parent="config"),
+-        "config-vrf": ModeSpec(vrf.vrf_tree(_common_config), parent="config"),
+-        "config-router-eigrp": ModeSpec(eigrp.classic_tree(_common_config), parent="config"),
+-        "config-router-eigrp6": ModeSpec(eigrp.tree6(_common_config), parent="config"),
+-        "config-router-eigrp-vrf": ModeSpec(eigrp.rec_tree(_common_config, "config-router-eigrp-vrf"),
++class _LazyModes(Mapping[str, ModeSpec]):
++    """Materialize a parser mode only when it is first used in this session."""
++
++    def __init__(self, factories: dict[str, Callable[[], ModeSpec]]) -> None:
++        self._factories = factories
++        self._built: dict[str, ModeSpec] = {}
++
++    def __getitem__(self, key: str) -> ModeSpec:
++        if key not in self._built:
++            self._built[key] = self._factories[key]()
++        return self._built[key]
++
++    def __iter__(self):
++        return iter(self._factories)
++
++    def __len__(self) -> int:
++        return len(self._factories)
++
++    def __contains__(self, key: object) -> bool:
++        return key in self._factories
++
++
++def build_modes(s: "Session", *, lazy: bool = False) -> Mapping[str, ModeSpec]:
++    factories = {
++        "user": lambda: ModeSpec(_exec_tree(s, privileged=False)),
++        "exec": lambda: ModeSpec(_exec_tree(s, privileged=True)),
++        "config": lambda: ModeSpec(_config_tree(s)),
++        "config-if": lambda: ModeSpec(_interface_tree(s), parent="config"),
++        "config-if-range": lambda: ModeSpec(_interface_tree(s), parent="config"),
++        "config-router": lambda: ModeSpec(_router_ospf_tree(s), parent="config"),
++        ospfv3.MODE_CLASSIC: lambda: ModeSpec(ospfv3.classic_tree(_common_config, _if_existing(s)), parent="config"),
++        ospfv3.MODE_AF: lambda: ModeSpec(ospfv3.af_tree(_common_config, _if_existing(s)), parent="config"),
++        ospfv3.MODE_FAMILY: lambda: ModeSpec(ospfv3.family_tree(_common_config, _if_existing(s)), parent=ospfv3.MODE_AF),
++        "config-router-bgp": lambda: ModeSpec(bgp.router_bgp_tree(s, _common_config, _if_config(s)), parent="config"),
++        "config-router-af": lambda: ModeSpec(bgp.router_af_tree(s, _common_config), parent="config-router-bgp"),
++        "config-route-map": lambda: ModeSpec(policy.route_map_tree(_common_config), parent="config"),
++        "config-vrf": lambda: ModeSpec(vrf.vrf_tree(_common_config), parent="config"),
++        "config-router-eigrp": lambda: ModeSpec(eigrp.classic_tree(_common_config), parent="config"),
++        "config-router-eigrp6": lambda: ModeSpec(eigrp.tree6(_common_config), parent="config"),
++        "config-router-eigrp-vrf": lambda: ModeSpec(eigrp.rec_tree(_common_config, "config-router-eigrp-vrf"),
+                                             parent="config-router-eigrp"),
+-        "config-router-eigrp-named": ModeSpec(eigrp.named_tree(_common_config), parent="config"),
+-        "config-router-eigrp-af": ModeSpec(eigrp.named_af_tree(_common_config), parent="config-router-eigrp-named"),
+-        "config-router-eigrp-af-rec": ModeSpec(eigrp.rec_tree(_common_config, "config-router-eigrp-af-rec"),
++        "config-router-eigrp-named": lambda: ModeSpec(eigrp.named_tree(_common_config), parent="config"),
++        "config-router-eigrp-af": lambda: ModeSpec(eigrp.named_af_tree(_common_config), parent="config-router-eigrp-named"),
++        "config-router-eigrp-af-rec": lambda: ModeSpec(eigrp.rec_tree(_common_config, "config-router-eigrp-af-rec"),
+                                                parent="config-router-eigrp-named"),
+-        "config-router-eigrp-afif": ModeSpec(eigrp.afif_tree(_common_config), parent="config-router-eigrp-af"),
+-        "config-router-eigrp-topo": ModeSpec(eigrp.topology_tree(_common_config), parent="config-router-eigrp-af"),
+-        "config-keychain": ModeSpec(eigrp.keychain_tree(_common_config), parent="config"),
+-        "config-keychain-key": ModeSpec(eigrp.key_tree(_common_config), parent="config-keychain"),
+-        "config-vlan": ModeSpec(switching.vlan_tree(_common_config), parent="config"),
+-        "config-std-nacl": ModeSpec(acl.acl_tree(_common_config), parent="config"),
+-        "config-ext-nacl": ModeSpec(acl.acl_tree(_common_config), parent="config"),
+-        "config-ipv6-acl": ModeSpec(acl.acl_tree(_common_config), parent="config"),
+-        "config-vlan-config": ModeSpec(switching.vlan_config_tree(_common_config), parent="config"),
+-        "config-vrf-af": ModeSpec(vrf.vrf_af_tree(_common_config), parent="config-vrf"),
+-        "config-archive": ModeSpec(files.archive_tree(_common_config), parent="config"),
+-        "config-line": ModeSpec(term_lines.line_tree(_common_config), parent="config"),
+-        "config-sg-tacacs+": ModeSpec(bolt_aaa.group_tree(_common_config), parent="config"),
+-        "config-server-tacacs": ModeSpec(bolt_aaa.server_tree(_common_config), parent="config"),
+-        "config-if-vrrp": ModeSpec(fhrp.vrrp3_tree(_common_config), parent="config-if"),
+-        "config-track": ModeSpec(fhrp.track_tree(_common_config), parent="config"),
+-        "config-dhcp": ModeSpec(bolt_dhcp.pool_tree(_common_config), parent="config"),
+-        "config-dhcpv6": ModeSpec(bolt_dhcp6.pool_tree(_common_config), parent="config"),
+-        "config-bfd": ModeSpec(bolt_bfd.template_tree(_common_config), parent="config"),
++        "config-router-eigrp-afif": lambda: ModeSpec(eigrp.afif_tree(_common_config), parent="config-router-eigrp-af"),
++        "config-router-eigrp-topo": lambda: ModeSpec(eigrp.topology_tree(_common_config), parent="config-router-eigrp-af"),
++        "config-keychain": lambda: ModeSpec(eigrp.keychain_tree(_common_config), parent="config"),
++        "config-keychain-key": lambda: ModeSpec(eigrp.key_tree(_common_config), parent="config-keychain"),
++        "config-vlan": lambda: ModeSpec(switching.vlan_tree(_common_config), parent="config"),
++        "config-std-nacl": lambda: ModeSpec(acl.acl_tree(_common_config), parent="config"),
++        "config-ext-nacl": lambda: ModeSpec(acl.acl_tree(_common_config), parent="config"),
++        "config-ipv6-acl": lambda: ModeSpec(acl.acl_tree(_common_config), parent="config"),
++        "config-vlan-config": lambda: ModeSpec(switching.vlan_config_tree(_common_config), parent="config"),
++        "config-vrf-af": lambda: ModeSpec(vrf.vrf_af_tree(_common_config), parent="config-vrf"),
++        "config-archive": lambda: ModeSpec(files.archive_tree(_common_config), parent="config"),
++        "config-line": lambda: ModeSpec(term_lines.line_tree(_common_config), parent="config"),
++        "config-sg-tacacs+": lambda: ModeSpec(bolt_aaa.group_tree(_common_config), parent="config"),
++        "config-server-tacacs": lambda: ModeSpec(bolt_aaa.server_tree(_common_config), parent="config"),
++        "config-if-vrrp": lambda: ModeSpec(fhrp.vrrp3_tree(_common_config), parent="config-if"),
++        "config-track": lambda: ModeSpec(fhrp.track_tree(_common_config), parent="config"),
++        "config-dhcp": lambda: ModeSpec(bolt_dhcp.pool_tree(_common_config), parent="config"),
++        "config-dhcpv6": lambda: ModeSpec(bolt_dhcp6.pool_tree(_common_config), parent="config"),
++        "config-bfd": lambda: ModeSpec(bolt_bfd.template_tree(_common_config), parent="config"),
+     }
++    return _LazyModes(factories) if lazy else {key: make() for key, make in factories.items()}
+diff --git a/src/capeos/dialects/bolt/ipv6.py b/src/capeos/dialects/bolt/ipv6.py
+index 1eb1d41..0553fed 100644
+--- a/src/capeos/dialects/bolt/ipv6.py
++++ b/src/capeos/dialects/bolt/ipv6.py
+@@ -16,7 +16,6 @@ from capeos.dialects.bolt import dhcp6 as bolt_dhcp6
+ from capeos.dialects.bolt import ifnames
+ from capeos.dialects.bolt import nd as bolt_nd
+ from capeos.dialects.bolt import vrf as bolt_vrf
+-from capeos.dialects.bolt.views import status
+ from capeos.model import Device, Interface, Ipv6Address, Ipv6Route
+ 
+ if TYPE_CHECKING:
+@@ -355,6 +354,8 @@ def learned(intf: Interface, addrs: list[dict[str, Any]]) -> list[dict[str, Any]
+ 
+ 
+ def interface_brief(device: Device, link_up: Callable, ipv6_addrs: Callable) -> str:
++    from capeos.dialects.bolt.views import status
++
+     lines = []
+     for name in _ordered(device):
+         intf = device.interfaces[name]
+@@ -377,6 +378,8 @@ def interface_brief(device: Device, link_up: Callable, ipv6_addrs: Callable) ->
+ 
+ 
+ def interface_detail(device: Device, link_up: Callable, ipv6_addrs: Callable, only: str | None = None) -> str:
++    from capeos.dialects.bolt.views import status
++
+     lines = []
+     for name in ([only] if only else _ordered(device)):
+         intf = device.interfaces[name]
+diff --git a/src/capeos/events.py b/src/capeos/events.py
+index ee5b910..5e73db5 100644
+--- a/src/capeos/events.py
++++ b/src/capeos/events.py
+@@ -39,15 +39,19 @@ def _ospf_state(text: str) -> str:
+ 
+ class Events:
+     def __init__(self, state_dir: Path, sys_net: Path, sshd_log: Path, frr_json: Callable[[str], Any],
+-                 clock: Callable[[], float] = time.time) -> None:
++                 clock: Callable[[], float] = time.time, *,
++                 frr_json_many: Callable[[list[str]], list[Any]] | None = None) -> None:
+         self.state_dir = Path(state_dir)
+         self.sys_net = sys_net
+         self.sshd_log = sshd_log
+         self.frr_json = frr_json
++        self.frr_json_many = frr_json_many
+         self.clock = clock
+         self.offset = self._journal_end()
+         self.sshd_offset = self._file_end(sshd_log)
+         self.links: dict[str, tuple[bool, bool]] = {}
++        # Cache path names, never interface existence, file handles or carrier values.
++        self._link_paths: dict[str, tuple[str, Path, Path]] = {}
+         self.pending_up: set[str] = set()       # enabled by the CLI; LINK_UP once the link is up
+         # Empty, not unknown: at boot capeosd starts before FRR has any neighbor, so the first
+         # adjacencies are logged too.
+@@ -142,19 +146,29 @@ class Events:
+         return len(events)
+ 
+     # ----- interfaces -----------------------------------------------------------------
+-    def _carrier(self, linux: str) -> bool:
+-        try:
+-            return (self.sys_net / linux / "carrier").read_text().strip() == "1"
+-        except OSError:
+-            return False
+-
+     def watch_links(self, interfaces: dict[str, tuple[str, bool]]) -> None:
+         """interfaces: name -> (linux name, admin up). The CLI logs shutdown itself; this logs
+         carrier changes on enabled interfaces, and LINK_UP after `no shutdown`."""
+         for name, (linux, admin) in interfaces.items():
+-            if not (self.sys_net / linux).exists():
+-                continue
+-            up = admin and self._carrier(linux)
++            paths = self._link_paths.get(name)
++            if paths is None or paths[0] != linux:
++                port = self.sys_net / linux
++                paths = self._link_paths[name] = (linux, port, port / "carrier")
++            _, port, carrier = paths
++            # A successful carrier read already establishes presence. On failure
++            # distinguish a missing interface (skip) from an unreadable carrier
++            # on a present interface (down), just as the original watcher did.
++            if admin:
++                try:
++                    up = carrier.read_text().strip() == "1"
++                except OSError:
++                    if not port.exists():
++                        continue
++                    up = False
++            else:
++                if not port.exists():
++                    continue
++                up = False
+             was = self.links.get(name)
+             self.links[name] = (admin, up)
+             if name in self.pending_up and admin:
+@@ -174,6 +188,8 @@ class Events:
+                 self.emit(5, "PROTO_DOWN", f"Line protocol on {name} is down")
+         for name in [n for n in self.links if n not in interfaces]:
+             del self.links[name]
++        for name in [n for n in self._link_paths if n not in interfaces]:
++            del self._link_paths[name]
+ 
+     # ----- SSH logins -----------------------------------------------------------------
+     def watch_sshd(self) -> None:
+@@ -211,21 +227,89 @@ class Events:
+     def watch_routing(self, ospf_ids: dict[str, int], ifname: Callable[[str], str], every: float = 2.0,
+                       bfd_port: Callable[[str, str], str | None] | None = None,
+                       bfd_state: Path | None = None, ospf6: dict[str, tuple[int, str]] | None = None,
+-                      ospf6_state: Path | None = None) -> None:
++                      ospf6_state: Path | None = None, *, frr_profile: str = "full",
++                      adaptive_daemons: frozenset[str] | None = None) -> None:
+         now = self.clock()
+         if now - self.last_routing < every:
+             return
+         self.last_routing = now
+-        self._ospf(ospf_ids, ifname)
+-        self._ospf6(ospf6 or {}, ifname, ospf6_state)
+-        self._bgp()
+-        self._bfd(ifname, bfd_port or (lambda peer, vrf: None), bfd_state)
++        if adaptive_daemons is not None:
++            self._watch_adaptive(adaptive_daemons, ospf_ids, ifname, bfd_port, bfd_state,
++                                 ospf6 or {}, ospf6_state)
++            return
++        # The explicit lean profiles omit specific daemons. Keep all existing
++        # observations for the full profile, and monitor each enabled protocol.
++        if frr_profile == "bgp":
++            self._bgp()
++            return
++        instances = ospf6 or {}
++        full = frr_profile not in ("ospfv2", "ospfv2-bgp")
++        # Batch only the independent JSON snapshots, never event-dependent detail
++        # or counter queries. Keep the existing single-query path for one view.
++        query = self.frr_json
++        if self.frr_json_many is not None and frr_profile != "ospfv2":
++            commands = ["show ip ospf vrf all neighbor json"] if ospf_ids else []
++            if full:
++                commands.extend(self._ospf6_query(vrf) for vrf in instances)
++            commands.append("show bgp vrf all summary json")
++            if full:
++                commands.append("show bfd peers json")
++            query = self._snapshot_query(commands)
++        self._ospf(ospf_ids, ifname, query=query)
++        if frr_profile == "ospfv2":
++            return
++        if full:
++            self._ospf6(instances, ifname, ospf6_state, query=query)
++        self._bgp(query=query)
++        if full:
++            self._bfd(ifname, bfd_port or (lambda peer, vrf: None), bfd_state, query=query)
++
++    def _snapshot_query(self, commands: list[str]) -> Callable[[str], Any]:
++        if self.frr_json_many is not None and len(commands) > 1:
++            results = self.frr_json_many(commands)
++            if len(results) == len(commands):
++                snapshots = dict(zip(commands, results))
++                return lambda command: snapshots[command] if command in snapshots else self.frr_json(command)
++        return self.frr_json
+ 
+-    def _ospf(self, ospf_ids: dict[str, int], ifname: Callable[[str], str]) -> None:
++    def _watch_adaptive(self, enabled: frozenset[str], ospf_ids: dict[str, int],
++                        ifname: Callable[[str], str], bfd_port: Callable | None, bfd_state: Path | None,
++                        instances: dict[str, tuple[int, str]], ospf6_state: Path | None) -> None:
++        """Query only running optional daemons; retire previously observed sessions on removal."""
++        commands = []
++        if "ospfd" in enabled and ospf_ids:
++            commands.append("show ip ospf vrf all neighbor json")
++        if "ospf6d" in enabled:
++            commands.extend(self._ospf6_query(vrf) for vrf in instances)
++        if "bgpd" in enabled:
++            commands.append("show bgp vrf all summary json")
++        if "bfdd" in enabled:
++            commands.append("show bfd peers json")
++        query = self._snapshot_query(commands)
++        if "ospfd" in enabled:
++            self._ospf(ospf_ids, ifname, query=query)
++        else:
++            self.ospf = {}
++        if "ospf6d" in enabled:
++            self._ospf6(instances, ifname, ospf6_state, query=query)
++        elif self.ospf6:
++            self._ospf6({}, ifname, ospf6_state)
++        if "bgpd" in enabled:
++            self._bgp(query=query)
++        elif self.bgp:
++            empty = lambda command: {}
++            self._bgp(query=empty, detail_query=empty)
++        if "bfdd" in enabled:
++            self._bfd(ifname, bfd_port or (lambda peer, vrf: None), bfd_state, query=query)
++        elif self.bfd:
++            self._bfd(ifname, bfd_port or (lambda peer, vrf: None), bfd_state, query=lambda command: [])
++
++    def _ospf(self, ospf_ids: dict[str, int], ifname: Callable[[str], str], *,
++              query: Callable[[str], Any] | None = None) -> None:
+         if not ospf_ids:
+             self.ospf = {}
+             return
+-        data = self.frr_json("show ip ospf vrf all neighbor json") or {}
++        data = (query or self.frr_json)("show ip ospf vrf all neighbor json") or {}
+         if "neighbors" in data:
+             data = {"default": data}
+         cur: dict[tuple, str] = {}
+@@ -250,15 +334,19 @@ class Events:
+                                "vrf": vrf})
+         self.ospf = cur
+ 
++    @staticmethod
++    def _ospf6_query(vrf: str) -> str:
++        where = f" vrf {vrf}" if vrf != "default" else ""
++        return f"show ipv6 ospf6{where} neighbor json"
++
+     def _ospf6(self, instances: dict[str, tuple[int, str]], ifname: Callable[[str], str],
+-               state_file: Path | None) -> None:
++               state_file: Path | None, *, query: Callable[[str], Any] | None = None) -> None:
+         """B-044 item 32: 5 OSPFV3_ADJ on adjacency changes of the running OSPFv3 instances
+         (FRR VRF name -> (process ID, log mode)); every state change is counted for the views."""
+         from capeos.dialects.bolt.ospfv3_views import state_word
+         cur: dict[tuple, str] = {}
+         for vrf in instances:
+-            where = f" vrf {vrf}" if vrf != "default" else ""
+-            data = self.frr_json(f"show ipv6 ospf6{where} neighbor json") or {}
++            data = (query or self.frr_json)(self._ospf6_query(vrf)) or {}
+             for e in (data.get("neighbors") or []) if isinstance(data, dict) else []:
+                 if isinstance(e, dict) and e.get("neighborId"):
+                     cur[(vrf, str(e["neighborId"]), str(e.get("interfaceName") or ""))] = state_word(e.get("state"))
+@@ -290,8 +378,9 @@ class Events:
+         self.ospf6_changes = {}
+         self.ospf6_dirty = True
+ 
+-    def _bgp(self) -> None:
+-        data = self.frr_json("show bgp vrf all summary json") or {}
++    def _bgp(self, *, query: Callable[[str], Any] | None = None,
++             detail_query: Callable[[str], Any] | None = None) -> None:
++        data = (query or self.frr_json)("show bgp vrf all summary json") or {}
+         cur: dict[tuple, tuple[str, Any]] = {}
+         for vrf, body in data.items():
+             if not isinstance(body, dict):
+@@ -316,17 +405,17 @@ class Events:
+                     self.emit(5, "BGP_ADJ", f"{head} is up",
+                               obj={"peer": peer, "vrf": vrf, "state": "Established", "code": 0, "subcode": 0})
+                 else:
+-                    reason, code, sub = self._bgp_down(vrf, peer)
++                    reason, code, sub = self._bgp_down(vrf, peer, query=detail_query)
+                     self.emit(5, "BGP_ADJ", f"{head} is down: {reason or new[0]}",
+                               obj={"peer": peer, "vrf": vrf, "state": new[0], "code": code, "subcode": sub})
+         self.bgp = cur
+ 
+     def _bfd(self, ifname: Callable[[str], str], port: Callable[[str, str], str | None],
+-             state_file: Path | None) -> None:
++             state_file: Path | None, *, query: Callable[[str], Any] | None = None) -> None:
+         """B-036: 5 BFD_STATE on a session going up or down (B-038 item 22); and the times
+         each was seen going up and down, for the views (P-022 item 14)."""
+         from capeos import bfd as core
+-        peers = self.frr_json("show bfd peers json")
++        peers = (query or self.frr_json)("show bfd peers json")
+         if not isinstance(peers, list):
+             peers = []
+         counters = self.frr_json("show bfd peers counters json") if peers else []
+@@ -381,10 +470,10 @@ class Events:
+             except OSError:
+                 pass
+ 
+-    def _bgp_down(self, vrf: str, peer: str) -> tuple[str | None, int, int]:
++    def _bgp_down(self, vrf: str, peer: str, *, query: Callable[[str], Any] | None = None) -> tuple[str | None, int, int]:
+         """The reason FRR gives for a session going down, and the last NOTIFICATION's code
+         and subcode (0, 0 when there was none)."""
+-        data = self.frr_json(f"show bgp vrf {vrf} neighbors {peer} json") or {}
++        data = (query or self.frr_json)(f"show bgp vrf {vrf} neighbors {peer} json") or {}
+         p = data.get(peer) or {}
+         code = sub = 0
+         hexcode = str(p.get("lastErrorCodeSubcode") or "")
+diff --git a/src/capeos/live.py b/src/capeos/live.py
+index e4d8987..144a6c7 100644
+--- a/src/capeos/live.py
++++ b/src/capeos/live.py
+@@ -40,6 +40,66 @@ class Live:
+         except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
+             return None
+ 
++    def frr_json_many(self, commands: list[str]) -> list[Any]:
++        """Read independent FRR JSON views with one standard vtysh invocation.
++
++        The routing event monitor uses this for its fixed read-only queries. If
++        any result is missing, ambiguous, or failed, query each view separately
++        exactly as before rather than assigning a response to the wrong command.
++        """
++        if not self.vtysh or len(commands) < 2:
++            return [self.frr_json(command) for command in commands]
++        # The standard -E option emits the prompt and command before each
++        # response, so an empty or extra JSON response cannot shift attribution.
++        args = [self.vtysh, "-E"]
++        for command in commands:
++            args.extend(("-c", command))
++        try:
++            result = subprocess.run(args, capture_output=True, text=True, timeout=5, check=False)
++            lines = result.stdout.splitlines()
++            if result.returncode == 0 and not result.stderr.strip() and lines \
++                    and lines[0].endswith("# " + commands[0]):
++                prompt = lines[0][:-len(commands[0])]
++                values, start = [], 1
++                for command in commands[1:]:
++                    end = lines.index(prompt + command, start)
++                    values.append(json.loads("\n".join(lines[start:end])))
++                    start = end + 1
++                values.append(json.loads("\n".join(lines[start:])))
++                if all(isinstance(value, (dict, list)) for value in values):
++                    return values
++        except (OSError, subprocess.TimeoutExpired, ValueError):
++            pass
++        return [self.frr_json(command) for command in commands]
++
++    def event_json(self, command: str) -> Any:
++        """Use direct transport only for the fixed OSPF/BGP event views."""
++        from capeos.backend.frr_event_socket import EVENT_DAEMONS, event_json
++        value = event_json(command) if self.vtysh and command in EVENT_DAEMONS else None
++        return value if value is not None else self.frr_json(command)
++
++    def event_json_many(self, commands: list[str]) -> list[Any]:
++        from capeos.backend.frr_event_socket import EVENT_DAEMONS, event_json
++        if not self.vtysh or not any(command in EVENT_DAEMONS for command in commands):
++            return self.frr_json_many(commands)
++        direct, fallback = {}, []
++        for i, command in enumerate(commands):
++            if command not in EVENT_DAEMONS:
++                fallback.append((i, command))
++                continue
++            value = event_json(command)
++            if value is None:
++                # A failed optimized query reverts the entire snapshot to its
++                # original path, avoiding partial or mismatched results.
++                return self.frr_json_many(commands)
++            direct[i] = value
++        if fallback:
++            results = self.frr_json_many([command for _, command in fallback])
++            if len(results) != len(fallback):
++                return self.frr_json_many(commands)
++            direct.update((index, value) for (index, _), value in zip(fallback, results))
++        return [direct[i] for i in range(len(commands))]
++
+     def link_up(self, linux_name: str) -> bool | None:
+         """True/False for carrier on a kernel interface, None if the interface is unknown.
+         A port with no kernel device yet (CAPEOS_PORTS, not linked) has no carrier."""
+diff --git a/tests/test_adaptive_frr_profile.py b/tests/test_adaptive_frr_profile.py
+new file mode 100644
+index 0000000..01e249c
+--- /dev/null
++++ b/tests/test_adaptive_frr_profile.py
+@@ -0,0 +1,125 @@
++"""Adaptive optional FRR daemon lifecycle and routing observation."""
++import json
++import stat
++import subprocess
++
++import pytest
++
++from capeos.backend.frr_profile import AdaptiveFRR, daemon_flags, required_daemons
++from capeos.daemon import Reconciler
++from capeos.events import Events
++from capeos import daemon, logbus
++
++FLAGS = "# original\nzebra=yes\nstaticd=yes\nmgmtd=yes\nospfd=no\nbgpd=no\nospf6d=no\nbfdd=no\n# keep me\n"
++OSPF = 'show ip ospf vrf all neighbor json'
++BGP = 'show bgp vrf all summary json'
++BFD = 'show bfd peers json'
++
++
++@pytest.mark.parametrize('text,wanted', [
++    ('frr defaults traditional\ninterface eth1\n ip address 10.0.0.1/24\nexit\n', set()),
++    ('router ospf\n network 10.0.0.0/24 area 0\n', {'ospfd'}),
++    ('interface eth1\n ip ospf network point-to-point\n', {'ospfd'}),
++    ('router ospf6 vrf lab\n', {'ospf6d'}),
++    ('interface eth1\n ipv6 ospf6 area 0.0.0.0\n', {'ospf6d'}),
++    ('router bgp 65001\n neighbor 10.0.0.2 remote-as 65002\n', {'bgpd'}),
++    ('router bgp 65001\n neighbor 10.0.0.2 bfd\n', {'bgpd', 'bfdd'}),
++    ('interface eth1\n ip ospf bfd\n', {'ospfd', 'bfdd'}),
++    ('interface eth1\n ipv6 ospf6 bfd\n', {'ospf6d', 'bfdd'}),
++    ('bfd\n profile t100-r100-m3\n', {'bfdd'}),
++    ('interface eth1\n description router bgp\n', set()),
++])
++def test_required_daemons(text, wanted):
++    assert required_daemons(text) == wanted
++
++
++def test_daemon_flags_preserve_mandatory_and_comments():
++    current, text = daemon_flags(FLAGS, frozenset({'ospfd','bgpd'}))
++    assert not current
++    assert text == FLAGS.replace('ospfd=no','ospfd=yes').replace('bgpd=no','bgpd=yes')
++    assert daemon_flags(text, frozenset())[1] == FLAGS
++    for bad in (FLAGS+'bgpd=no\n', FLAGS.replace('bfdd=no\n',''), FLAGS.replace('ospfd=no','ospfd=maybe')):
++        with pytest.raises(ValueError): daemon_flags(bad, frozenset())
++
++
++def test_service_reload_updates_optional_flags_and_preserves_file_mode(tmp_path):
++    path=tmp_path/'daemons'; path.write_text(FLAGS); path.chmod(0o640)
++    active=set(); calls=[]
++    def service(args):
++        calls.append(args)
++        active.clear(); active.update(daemon_flags(path.read_text(), frozenset())[0])
++        return subprocess.CompletedProcess(args,0,'','')
++    lifecycle=AdaptiveFRR(path,service,probe=lambda: active,wait_seconds=0)
++    assert lifecycle.set_enabled(frozenset({'ospfd','bgpd'}))
++    assert lifecycle.enabled=={'ospfd','bgpd'} and len(calls)==1
++    assert lifecycle.set_enabled(frozenset({'ospfd','bgpd'})) and len(calls)==1
++    assert lifecycle.set_enabled(frozenset({'ospfd'})) and len(calls)==2
++    assert lifecycle.enabled=={'ospfd'} and stat.S_IMODE(path.stat().st_mode)==0o640
++    assert path.read_text()==FLAGS.replace('ospfd=no','ospfd=yes')
++    assert not list(tmp_path.glob('.capeos-daemons-*'))
++
++
++def test_service_failure_not_reported_as_success(tmp_path):
++    p=tmp_path/'daemons'; p.write_text(FLAGS)
++    calls=[]
++    def service(args):
++        calls.append(args); return subprocess.CompletedProcess(args,0,'','')
++    lifecycle=AdaptiveFRR(p,service,probe=lambda:set(),wait_seconds=0)
++    assert not lifecycle.set_enabled(frozenset({'ospfd'}))
++    assert lifecycle.enabled==set() and len(calls)==1
++    # A matching on-disk flag does not suppress the retry if the process is absent.
++    assert not lifecycle.set_enabled(frozenset({'ospfd'})) and len(calls)==2
++
++
++def test_reconcile_add_before_config_and_remove_after_success(tmp_path, monkeypatch):
++    path=tmp_path/'frr.conf'; old='router ospf\n'; new='router bgp 65001\n'; path.write_text(old)
++    monkeypatch.setenv('CAPEOS_FRR_PROFILE','adaptive')
++    rec=Reconciler('bolt',path,tmp_path/'reload',tmp_path,apply=True)
++    rec.last_frr=old; calls=[]
++    class Fake:
++        enabled=frozenset({'ospfd'})
++        def set_enabled(self,wanted):
++            calls.append(('services',wanted,path.read_text())); self.enabled=wanted; return True
++    rec.adaptive_frr=Fake()
++    def run(args):
++        calls.append(('render',path.read_text())); return subprocess.CompletedProcess(args,0,'','')
++    monkeypatch.setattr(daemon,'run',run)
++    assert rec.apply_frr_config(new)
++    assert calls==[('services',frozenset({'ospfd','bgpd'}),old),('render',new),('services',frozenset({'bgpd'}),new),('render',new)]
++    assert rec.last_frr==new
++    # Failure applying config must leave previously active daemons running.
++    calls.clear(); monkeypatch.setattr(daemon,'run',lambda args:subprocess.CompletedProcess(args,1,'','bad config'))
++    assert not rec.apply_frr_config(old)
++    assert calls==[('services',frozenset({'ospfd','bgpd'}),new)]
++    assert rec.last_frr==new and rec.adaptive_frr.enabled=={'bgpd','ospfd'}
++
++
++def test_fixed_profile_does_not_construct_adaptive_lifecycle(tmp_path,monkeypatch):
++    monkeypatch.setenv('CAPEOS_FRR_PROFILE','full')
++    rec=Reconciler('bolt',tmp_path/'frr.conf',tmp_path/'reload',tmp_path,apply=True)
++    calls=[]
++    monkeypatch.setattr(daemon,'run',lambda args:(calls.append(args) or subprocess.CompletedProcess(args,0,'','')))
++    assert rec.apply_frr_config('router bgp 65001\n')
++    assert rec.apply_frr_config('router bgp 65001\n')
++    assert len(calls)==1 and rec.adaptive_frr is None
++
++
++def test_adaptive_polls_only_started_daemons_and_retires_old_events(tmp_path):
++    now=[100.0]; singles=[]; batches=[]
++    peer={'state':'Established','remoteAs':65002}
++    data={OSPF:{'default':{'neighbors':{'2.2.2.2':[{'nbrState':'Full/-','ifaceName':'eth1'}]}}},
++          BGP:{'default':{'ipv4Unicast':{'peers':{'10.12.0.2':peer}}}},
++          BFD:[]}
++    def one(cmd): singles.append(cmd); return data[cmd]
++    def many(cmds): batches.append(cmds); return [data[c] for c in cmds]
++    ev=Events(tmp_path,tmp_path,tmp_path/'sshd.log',one,clock=lambda:now[0],frr_json_many=many)
++    names=lambda n:n
++    ev.watch_routing({},names,frr_profile='adaptive',adaptive_daemons=frozenset())
++    assert not singles and not batches
++    now[0]+=3; ev.watch_routing({'default':1},names,frr_profile='adaptive',adaptive_daemons=frozenset({'ospfd','bgpd'}))
++    assert batches==[[OSPF,BGP]] and not singles
++    now[0]+=3; ev.watch_routing({'default':1},names,frr_profile='adaptive',adaptive_daemons=frozenset({'ospfd'}))
++    assert singles==[OSPF]  # no summary or detail query to the stopped bgpd
++    rows=logbus.read_journal(tmp_path,0)[0]
++    assert [r['mnemonic'] for r in rows]==['OSPF_ADJ','BGP_ADJ','BGP_ADJ']
++    assert rows[-1]['obj']['state']=='Idle'
+diff --git a/tests/test_frr_event_socket.py b/tests/test_frr_event_socket.py
+new file mode 100644
+index 0000000..67bcc3b
+--- /dev/null
++++ b/tests/test_frr_event_socket.py
+@@ -0,0 +1,102 @@
++"""Bounded, allowlisted read-only FRR event transport and original fallback."""
++from pathlib import Path
++from types import SimpleNamespace
++
++import pytest
++
++from capeos.backend import frr_event_socket as transport
++from capeos.live import Live
++
++OSPF = "show ip ospf vrf all neighbor json"
++BFD = "show bfd peers json"
++BGP = "show bgp vrf all summary json"
++OSPF6 = "show ipv6 ospf6 neighbor json"
++
++
++class FakeSocket:
++    def __init__(self, chunks):
++        self.chunks = list(chunks)
++        self.connected = None
++        self.sent = None
++        self.closed = False
++
++    def __enter__(self):
++        return self
++
++    def __exit__(self, *_):
++        self.closed = True
++
++    def settimeout(self, value):
++        assert 0 < value <= transport.TIMEOUT
++
++    def connect(self, path):
++        self.connected = path
++
++    def sendall(self, command):
++        self.sent = command
++
++    def recv(self, _):
++        item = self.chunks.pop(0) if self.chunks else b""
++        if isinstance(item, Exception):
++            raise item
++        return item
++
++
++def install(monkeypatch, chunks):
++    fake = FakeSocket(chunks)
++    monkeypatch.setattr(transport, "socket", SimpleNamespace(AF_UNIX=1, SOCK_STREAM=2,
++                                                            socket=lambda *_: fake))
++    return fake
++
++
++@pytest.mark.parametrize("command,daemon", [(OSPF, "ospfd"), (BGP, "bgpd"), (OSPF6, "ospf6d")])
++def test_exact_queries_and_fragmented_success(monkeypatch, command, daemon):
++    fake = install(monkeypatch, [b'{"neigh', b'bors":{}}\n\x00', b'\x00', b'\x00\x00'])
++    assert transport.event_json(command, run_dir=Path("/local")) == {"neighbors": {}}
++    assert fake.connected == f"/local/{daemon}.vty" and fake.sent == command.encode() + b"\0" and fake.closed
++
++
++@pytest.mark.parametrize("chunks", [
++    [b'{}\x00\x00\x00\x01'], [b'{}\x00\x01\x00\x00'], [b'{}\x00\x00\x00\x00extra'],
++    [b'{broken\x00\x00\x00\x00'], [b'null\x00\x00\x00\x00'], [b'{}\x00\x00', b''],
++    [b''], [TimeoutError()], [OSError("closed")],
++])
++def test_invalid_or_failed_replies_request_fallback(monkeypatch, chunks):
++    fake = install(monkeypatch, chunks)
++    assert transport.event_json(OSPF) is None and fake.closed
++
++
++def test_non_allowlisted_commands_never_connect_and_size_is_bounded(monkeypatch):
++    fake = install(monkeypatch, [b'{"oversized":true}\x00\x00\x00\x00'])
++    for command in (BFD, "show version", "show ipv6 ospf6 vrf blue neighbor json", OSPF + "\n"):
++        assert transport.event_json(command) is None
++    assert fake.connected is None
++    monkeypatch.setattr(transport, "MAX_REPLY", 4)
++    assert transport.event_json(OSPF) is None
++
++
++def test_live_event_queries_preserve_standard_fallback(monkeypatch):
++    live = Live(vtysh="vtysh"); calls=[]; batch=[]
++    def direct(command):
++        calls.append(command)
++        assert command != BFD
++        return {OSPF: {"neighbors": {}}, OSPF6: []}.get(command)
++    monkeypatch.setattr(transport, "event_json", direct)
++    monkeypatch.setattr(live, "frr_json", lambda c: {"fallback": c})
++    def original(commands):
++        batch.append(commands)
++        return [{"fallback": c} for c in commands]
++    monkeypatch.setattr(live, "frr_json_many", original)
++    assert live.event_json(OSPF) == {"neighbors": {}}
++    assert live.event_json(BGP) == {"fallback": BGP}
++    assert live.event_json(BFD) == {"fallback": BFD}
++    assert live.event_json_many([OSPF, OSPF6]) == [{"neighbors": {}}, []] and not batch
++    assert live.event_json_many([OSPF, BFD, OSPF6]) == [{"neighbors": {}}, {"fallback": BFD}, []]
++    assert batch[-1] == [BFD]
++    assert live.event_json_many([OSPF, BGP]) == [{"fallback": OSPF}, {"fallback": BGP}]
++    assert batch[-1] == [OSPF, BGP]
++    assert live.event_json_many([OSPF, "show version"]) == [{"neighbors": {}}, {"fallback": "show version"}]
++    assert batch[-1] == ["show version"]
++    before = len(calls)
++    assert live.event_json_many([BFD]) == [{"fallback": BFD}]
++    assert len(calls) == before
+diff --git a/tests/test_frr_json_batch.py b/tests/test_frr_json_batch.py
+new file mode 100644
+index 0000000..3e4db32
+--- /dev/null
++++ b/tests/test_frr_json_batch.py
+@@ -0,0 +1,110 @@
++"""Batched routing telemetry retains command boundaries and the single-query fallback."""
++import subprocess
++
++import pytest
++
++from capeos.live import Live
++from capeos.events import Events
++from capeos import logbus
++
++OSPF = 'show ip ospf vrf all neighbor json'
++OSPF6 = 'show ipv6 ospf6 neighbor json'
++OSPF6_VRF = 'show ipv6 ospf6 vrf lab neighbor json'
++BGP = 'show bgp vrf all summary json'
++BFD = 'show bfd peers json'
++BFD_COUNTERS = 'show bfd peers counters json'
++BGP_DETAIL = 'show bgp vrf default neighbors 10.12.0.2 json'
++
++
++def test_batch_reads_individually_delimited_objects(monkeypatch):
++    calls = []
++    def run(args, **kw):
++        calls.append(args)
++        return subprocess.CompletedProcess(args, 0, f'r1# {OSPF}\n{{"a": 1}}\nr1# {BFD}\n[]\n', '')
++    monkeypatch.setattr(subprocess, 'run', run)
++    assert Live(vtysh='vtysh').frr_json_many([OSPF, BFD]) == [{'a': 1}, []]
++    assert calls == [['vtysh', '-E', '-c', OSPF, '-c', BFD]]
++
++
++@pytest.mark.parametrize('stdout,rc,stderr', [
++    (f'r1# {OSPF}\n{{}}\nr1# {BFD}\n', 0, ''),
++    (f'r1# {OSPF}\n{{}}\n[]\nr1# {BFD}\n', 0, ''),
++    (f'r1# {OSPF}\n{{}}\nr1# {BGP}\n[]', 0, ''),
++    (f'r1# {OSPF}\n{{}}\nr1# {BFD}\n[]\n', 1, ''),
++    (f'r1# {OSPF}\n{{}}\nr1# {BFD}\n[]\n', 0, 'warning'),
++    ('{}\n[]\n', 0, ''),
++    (f'r1# {OSPF}\nnull\nr1# {BFD}\n[]\n', 0, ''),
++])
++def test_batch_failure_queries_each_command_separately(monkeypatch, stdout, rc, stderr):
++    calls = []
++    def run(args, **kw):
++        calls.append(args)
++        if '-E' in args:
++            return subprocess.CompletedProcess(args, rc, stdout, stderr)
++        return subprocess.CompletedProcess(args, 0, '{}' if args[-1] == OSPF else '[]', '')
++    monkeypatch.setattr(subprocess, 'run', run)
++    assert Live(vtysh='vtysh').frr_json_many([OSPF, BFD]) == [{}, []]
++    assert calls[1:] == [['vtysh', '-c', OSPF], ['vtysh', '-c', BFD]]
++
++
++def test_batch_timeout_falls_back_and_single_query_is_unchanged(monkeypatch):
++    calls = []
++    def run(args, **kw):
++        calls.append(args)
++        if '-E' in args:
++            raise subprocess.TimeoutExpired(args, 5)
++        return subprocess.CompletedProcess(args, 0, '{}', '')
++    monkeypatch.setattr(subprocess, 'run', run)
++    live = Live(vtysh='vtysh')
++    assert live.frr_json_many([OSPF, BGP]) == [{}, {}]
++    assert live.frr_json_many([BGP]) == [{}]
++    assert live.frr_json_many([]) == []
++    assert calls[-1] == ['vtysh', '-c', BGP]
++    assert Live(vtysh='').frr_json_many([OSPF, BGP]) == [None, None]
++
++
++def test_full_batch_and_conditional_event_detail(tmp_path):
++    now = [100.0]
++    batches, singles = [], []
++    ospf_neighbor = {'nbrState': 'Full/-', 'ifaceName': 'eth1', 'ifaceAddress': '10.12.0.2'}
++    bgp_peer = {'state': 'Established', 'remoteAs': 65002}
++    ospf6_neighbor = {'neighborId': '2.2.2.2', 'state': 'Full', 'interfaceName': 'eth1'}
++    bfd_peer = {'id': 1, 'peer': '10.12.0.2', 'vrf': 'default', 'interface': 'eth1', 'status': 'up', 'uptime': 5}
++    data = {OSPF: {'default': {'neighbors': {'2.2.2.2': [ospf_neighbor]}}},
++            OSPF6: {'neighbors': [ospf6_neighbor]}, OSPF6_VRF: {'neighbors': []},
++            BGP: {'default': {'ipv4Unicast': {'peers': {'10.12.0.2': bgp_peer}}}},
++            BFD: [bfd_peer], BFD_COUNTERS: [{'id': 1, 'session-down': 0}],
++            BGP_DETAIL: {'10.12.0.2': {'lastResetDueTo': 'Interface down'}}}
++    def one(command):
++        singles.append(command)
++        return data[command]
++    def many(commands):
++        batches.append(commands)
++        return [data[c] for c in commands]
++    ev = Events(tmp_path, tmp_path, tmp_path/'sshd.log', one, clock=lambda: now[0], frr_json_many=many)
++    names = {'eth1': 'GigabitEthernet1'}.get
++    ev.watch_routing({'default': 1}, names, ospf6={'default': (1, 'normal'), 'lab': (2, 'normal')})
++    assert batches == [[OSPF, OSPF6, OSPF6_VRF, BGP, BFD]]
++    assert singles == [BFD_COUNTERS]
++    assert [e['mnemonic'] for e in logbus.read_journal(tmp_path, 0)[0]] == ['OSPF_ADJ','OSPFV3_ADJ','BGP_ADJ','BFD_STATE']
++    bgp_peer['state'] = 'Active'
++    now[0] += 3
++    ev.watch_routing({'default': 1}, names, ospf6={'default': (1, 'normal'), 'lab': (2, 'normal')})
++    assert singles == [BFD_COUNTERS, BGP_DETAIL, BFD_COUNTERS]
++    assert 'Interface down' in logbus.read_journal(tmp_path, 0)[0][-1]['text']
++
++
++@pytest.mark.parametrize('profile,expected_batch,expected_single', [
++    ('ospfv2', [], [OSPF]), ('bgp', [], [BGP]), ('ospfv2-bgp', [[OSPF, BGP]], []),
++])
++def test_only_multi_query_profile_batches(tmp_path, profile, expected_batch, expected_single):
++    batches, singles = [], []
++    def one(command):
++        singles.append(command)
++        return {}
++    def many(commands):
++        batches.append(commands)
++        return [{} for _ in commands]
++    ev = Events(tmp_path, tmp_path, tmp_path/'sshd.log', one, clock=lambda: 100, frr_json_many=many)
++    ev.watch_routing({'default': 1}, lambda n: n, frr_profile=profile)
++    assert batches == expected_batch and singles == expected_single
+diff --git a/tests/test_lazy_bolt_modes.py b/tests/test_lazy_bolt_modes.py
+new file mode 100644
+index 0000000..1045a78
+--- /dev/null
++++ b/tests/test_lazy_bolt_modes.py
+@@ -0,0 +1,95 @@
++"""The daemon may defer Bolt grammar trees without changing configuration semantics."""
++from pathlib import Path
++
++import pytest
++
++from capeos.backend import frr
++from capeos.cli.session import Session
++from capeos.daemon import Reconciler
++from capeos.dialects.bolt import DIALECT
++from capeos.model import Device
++from test_backend_bolt_configs import CONFIGS, session
++
++
++def make_session(lazy=False):
++    device = Device()
++    ports = DIALECT.default_ports(["eth0", "eth1", "eth2", "eth3"])
++    device.add_ports(ports, admin_up=DIALECT.default_admin_up(ports))
++    return Session(DIALECT, device, lazy_modes=lazy)
++
++
++def test_deferred_mode_map_builds_only_requested_modes():
++    eager = make_session()
++    lazy = make_session(True)
++    assert isinstance(eager.modes, dict)
++    assert set(lazy.modes) == set(eager.modes)
++    assert "config" in lazy.modes and lazy.modes._built == {}
++    first = lazy.modes["config"]
++    assert lazy.modes["config"] is first
++    assert set(lazy.modes._built) == {"config"}
++    with pytest.raises(KeyError):
++        lazy.modes["unknown"]
++
++
++@pytest.mark.parametrize("name", sorted(CONFIGS))
++def test_deferred_parsing_matches_eager_saved_config(tmp_path, name):
++    text = session(tmp_path / "original", CONFIGS[name]).running_config()
++    eager, lazy = make_session(), make_session(True)
++    assert eager.load_config(text) == lazy.load_config(text) == []
++    assert eager.running_config() == lazy.running_config()
++    assert frr.render(eager.device, DIALECT) == frr.render(lazy.device, DIALECT)
++    assert len(lazy.modes._built) < len(lazy.modes)
++    assert "user" not in lazy.modes._built
++    net = tmp_path / "net"; net.mkdir()
++    for i in range(4):
++        (net / f"eth{i}").mkdir()
++    daemon = Reconciler("bolt", Path("/tmp/test-frr.conf"), Path("/dev/null"), net, apply=False)
++    device = daemon.model(text)
++    assert DIALECT.render_running(device) == lazy.running_config()
++    assert frr.render(device, DIALECT) == frr.render(lazy.device, DIALECT)
++
++
++def test_one_shot_parser_releases_mode_references(tmp_path, monkeypatch):
++    import gc
++    import weakref
++    import capeos.daemon as daemon_module
++
++    seen = []
++    class TrackSession(Session):
++        def __init__(self, *args, **kwargs):
++            super().__init__(*args, **kwargs)
++            seen.append(weakref.ref(self))
++
++    monkeypatch.setattr(daemon_module, "Session", TrackSession)
++    net = tmp_path / "net"; net.mkdir()
++    (net / "eth0").mkdir(); (net / "eth1").mkdir()
++    rec = Reconciler("bolt", tmp_path / "frr", tmp_path / "reload", net, apply=False)
++    enabled = gc.isenabled()
++    gc.disable()
++    try:
++        device = rec.model("hostname r1\ninterface GigabitEthernet1\n no shutdown\nend\n")
++        assert device.hostname == "r1"
++        assert len(seen) == 1 and seen[0]() is None
++    finally:
++        if enabled:
++            gc.enable()
++
++
++def test_background_parser_defers_cli_only_imports():
++    import os
++    import subprocess
++    import sys
++    from pathlib import Path
++
++    source = Path(__file__).resolve().parents[1] / "src"
++    code = """
++import sys
++from pathlib import Path
++from capeos.daemon import Reconciler
++rec = Reconciler('bolt', Path('/tmp/test-frr'), Path('/dev/null'), Path('/nonexistent'), apply=False)
++assert rec.model('hostname r1\\nend\\n').hostname == 'r1'
++for name in ('views', 'ops', 'reach', 'eigrp_views', 'ospfv3_views'):
++    assert 'capeos.dialects.bolt.' + name not in sys.modules, name
++"""
++    subprocess.run([sys.executable, '-c', code], check=True,
++                   env={**os.environ, 'PYTHONPATH': str(source), 'PYTHONDONTWRITEBYTECODE': '1'})
+diff --git a/tests/test_lldp_batch.py b/tests/test_lldp_batch.py
+new file mode 100644
+index 0000000..a26103e
+--- /dev/null
++++ b/tests/test_lldp_batch.py
+@@ -0,0 +1,42 @@
++"""Batch the existing lldpcli configuration without changing command semantics."""
++import subprocess
++from capeos import daemon
++
++
++def rec():
++    return object.__new__(daemon.Reconciler)
++
++
++def test_lldp_batch_success(monkeypatch):
++    calls = []
++    def batch(cmd, **kwargs):
++        calls.append((cmd, kwargs))
++        return subprocess.CompletedProcess(cmd, 0, "\n", "")
++    monkeypatch.setattr(daemon.subprocess, "run", batch)
++    commands = ['configure lldp tx-interval 5', 'configure ports eth1 lldp portidsubtype local Gi1 description "a b"']
++    rec()._apply_lldp_commands(commands)
++    assert len(calls) == 1
++    assert calls[0][0] == ["lldpcli", "-c", "/dev/stdin"]
++    assert calls[0][1]["input"] == "\n".join(commands) + "\n"
++
++
++def test_lldp_batch_fallback_on_zero_exit_diagnostic(monkeypatch):
++    calls = []
++    monkeypatch.setattr(daemon.subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "", "unknown command"))
++    def individual(cmd):
++        calls.append(cmd)
++        return subprocess.CompletedProcess(cmd, 0, "", "")
++    monkeypatch.setattr(daemon, "run", individual)
++    rec()._apply_lldp_commands(['configure lldp tx-interval 5', 'configure ports eth1 lldp portidsubtype local Gi1 description "a b"'])
++    assert calls == [["lldpcli", "configure", "lldp", "tx-interval", "5"],
++                     ["lldpcli", "configure", "ports", "eth1", "lldp", "portidsubtype", "local", "Gi1", "description", "a b"]]
++
++
++def test_lldp_multiline_does_not_change_command_boundaries(monkeypatch):
++    calls = []
++    def unexpected(*args, **kwargs):
++        raise AssertionError("multi-line config must keep the original invocation")
++    monkeypatch.setattr(daemon.subprocess, "run", unexpected)
++    monkeypatch.setattr(daemon, "run", lambda cmd: (calls.append(cmd) or subprocess.CompletedProcess(cmd, 0, "", "")))
++    rec()._apply_lldp_commands(['configure ports eth1 lldp portidsubtype local Gi1 description "a\nb"'])
++    assert calls[0][-1] == "a\nb"
+diff --git a/tests/test_lldp_startup_probe.py b/tests/test_lldp_startup_probe.py
+new file mode 100644
+index 0000000..3827d33
+--- /dev/null
++++ b/tests/test_lldp_startup_probe.py
+@@ -0,0 +1,65 @@
++"""Only recover a proven stalled active transmitting LLDP port, once."""
++import json
++import subprocess
++from types import SimpleNamespace as NS
++from capeos import daemon
++
++
++def device(timer=5, enabled=True, ports=None):
++    return NS(lldp=NS(timer=timer, enabled=enabled), interfaces=ports or {})
++
++
++def rec(monkeypatch, d):
++    r = object.__new__(daemon.Reconciler)
++    r._lldp_probe = None
++    monkeypatch.setattr(daemon.time, "monotonic", lambda: 0.0)
++    r._arm_lldp_startup_probe(d)
++    return r
++
++
++def test_startup_probe_success_is_one_time(monkeypatch):
++    d = device(); r = rec(monkeypatch, d); rows = iter([{"eth1":(2,1)}, {"eth1":(2,3)}]); calls=[]
++    r._lldp_tx_snapshot = lambda _: (calls.append(1) or next(rows))
++    r.check_lldp_startup(d,0); assert not calls
++    r.check_lldp_startup(d,5); r.check_lldp_startup(d,17)
++    assert r._lldp_probe is None and len(calls)==2
++    r.check_lldp_startup(d,200); assert len(calls)==2
++
++
++def test_startup_probe_stalled_restarts_only_once(monkeypatch):
++    d=device(); r=rec(monkeypatch,d); r._lldp_tx_snapshot=lambda _:{"eth1":(2,1)}; recovered=[]
++    def restart(_):
++        recovered.append(True); r._arm_lldp_startup_probe(d); r._lldp_probe['restarted']=True
++    r._restart_stalled_lldp=restart
++    r.check_lldp_startup(d,5);r.check_lldp_startup(d,17);assert len(recovered)==1
++    r.check_lldp_startup(d,5);r.check_lldp_startup(d,17);assert len(recovered)==1 and r._lldp_probe is None
++
++
++def test_carrier_change_and_counter_reset_rebaseline(monkeypatch):
++    d=device(); r=rec(monkeypatch,d); rows=iter([{"eth1":(2,8)},{"eth1":(3,8)},{"eth1":(3,1)},{"eth1":(3,3)}]);r._lldp_tx_snapshot=lambda _:next(rows)
++    r._restart_stalled_lldp=lambda _: (_ for _ in ()).throw(AssertionError("must not restart"))
++    for now in [5,17,29,41]:r.check_lldp_startup(d,now)
++    assert r._lldp_probe is None
++
++
++def test_no_active_or_unreadable_stats_expire_without_restart(monkeypatch):
++    d=device();r=rec(monkeypatch,d);r._lldp_tx_snapshot=lambda _:None
++    r._restart_stalled_lldp=lambda _: (_ for _ in ()).throw(AssertionError("unknown is not stalled"))
++    for now in [5,10,15,60]:r.check_lldp_startup(d,now)
++    assert r._lldp_probe is None
++
++
++def test_timer_edit_rebaselines(monkeypatch):
++    d=device();r=rec(monkeypatch,d);r._lldp_tx_snapshot=lambda _:{"eth1":(2,1)};r.check_lldp_startup(d,5)
++    d.lldp.timer=30;r.check_lldp_startup(d,17)
++    assert r._lldp_probe['sample'] is None and r._lldp_probe['due']==47
++
++
++def test_snapshot_checks_only_active_transmitting_data_ports(monkeypatch,tmp_path):
++    d=device(ports={"mgmt":NS(lldp_transmit=True),"data":NS(lldp_transmit=True),"rx":NS(lldp_transmit=False),"down":NS(lldp_transmit=True)})
++    r=rec(monkeypatch,d);r.sys_net=tmp_path;r.dialect=NS(linux_name=lambda n:{"mgmt":"eth0","data":"eth1","rx":"eth2","down":"eth3"}[n],management_port="mgmt")
++    for port,carrier in [('eth0','1'),('eth1','1'),('eth2','1'),('eth3','0')]:
++        path=tmp_path/port;path.mkdir();(path/'carrier').write_text(carrier);(path/'carrier_changes').write_text('2')
++    stats={"lldp":[{"interface":[{"name":f"eth{i}","tx":[{"tx":"4"}]} for i in range(4)]}]}
++    monkeypatch.setattr(daemon.subprocess,"run",lambda cmd,**kw:subprocess.CompletedProcess(cmd,0,json.dumps(stats),""))
++    assert r._lldp_tx_snapshot(d)=={"eth1":(2,4)}
+diff --git a/tests/test_mgmt_route_refresh.py b/tests/test_mgmt_route_refresh.py
+new file mode 100644
+index 0000000..7aa6cdc
+--- /dev/null
++++ b/tests/test_mgmt_route_refresh.py
+@@ -0,0 +1,141 @@
++"""Do not rewrite correct management routes; still repair external changes."""
++import json
++import subprocess
++
++import pytest
++
++from capeos import daemon
++
++
++class FakeIp:
++    def __init__(self):
++        self.main = [{"dst": "default", "dev": "eth0", "gateway": "172.30.0.1"}]
++        self.routes = []
++        self.local = "172.30.0.2"
++        self.prefix = "172.30.0.0/24"
++        self.snapshot = None
++        self.calls = []
++
++    def __call__(self, cmd):
++        self.calls.append(cmd)
++        if cmd[1] == "-j" and cmd[3:] == ["route", "show", "table", "all", "dev", "eth0"]:
++            if self.snapshot is not None:
++                return subprocess.CompletedProcess(cmd, *self.snapshot)
++            out = self.routes + [{k: v for k, v in r.items() if k != "dev"} for r in self.main if r.get("dev") == "eth0"]
++        elif cmd[1] == "-j" and cmd[3:5] == ["route", "show"]:
++            out = self.main
++        elif cmd[1] == "-j" and cmd[3:5] == ["addr", "show"]:
++            out = [{"addr_info": [{"local": self.local, "prefixlen": 24}]}]
++        elif cmd[1] == "-j" and cmd[3:5] == ["rule", "show"]:
++            out = [{"priority": 990, "table": "250", "src": self.local}]
++        elif cmd[2:4] == ["route", "del"]:
++            self.main = []
++            out = []
++        elif cmd[2:4] == ["route", "replace"]:
++            table, dst = cmd[-1], cmd[4]
++            row = {"table": table, "dst": dst, "flags": []}
++            if cmd[1] == "-6":
++                row.update(metric=1024, pref="medium")
++            if "via" in cmd:
++                row["gateway"] = cmd[cmd.index("via") + 1]
++            else:
++                row["prefsrc"] = cmd[cmd.index("src") + 1]
++                if cmd[1] == "-4":
++                    row["scope"] = "link"
++            self.routes = [r for r in self.routes if (r["table"], r["dst"]) != (table, dst)] + [row]
++            out = []
++        else:
++            raise AssertionError(cmd)
++        return subprocess.CompletedProcess(cmd, 0, json.dumps(out), "")
++
++    def replacements(self):
++        return [c for c in self.calls if c[2:4] == ["route", "replace"]]
++
++
++@pytest.fixture
++def trial(monkeypatch, tmp_path):
++    ip = FakeIp()
++    monkeypatch.setattr(daemon, "run", ip)
++    rec = daemon.Reconciler("bolt", tmp_path / "frr", tmp_path / "reload", tmp_path / "net", apply=False)
++    return rec, ip
++
++
++def test_correct_routes_are_not_written_again(trial):
++    rec, ip = trial
++    rec._management_default("4")
++    assert len(ip.replacements()) == 3 and not ip.main
++    ip.calls.clear()
++    rec._management_default("4")
++    assert not ip.replacements()
++    assert [c[3:] for c in ip.calls if c[1] == "-j" and c[3:5] == ["route", "show"]] == [["route", "show", "table", "all", "dev", "eth0"]]
++    assert any(c[3:5] == ["rule", "show"] for c in ip.calls if len(c) > 4)
++
++
++def test_route_deleted_or_changed_is_restored(trial):
++    rec, ip = trial
++    rec._management_default("4")
++    ip.routes = [r for r in ip.routes if r["table"] != "default"]
++    ip.routes[0]["gateway"] = "172.30.0.254"
++    ip.calls.clear()
++    rec._management_default("4")
++    assert len(ip.replacements()) == 2
++    assert all(r.get("gateway") == "172.30.0.1" for r in ip.routes if r["dst"] == "default")
++
++
++def test_new_main_management_gateway_is_moved_and_reconciled(trial):
++    rec, ip = trial
++    rec._management_default("4")
++    ip.main = [{"dst": "default", "dev": "eth0", "gateway": "172.30.0.254", "protocol": "dhcp"}]
++    ip.calls.clear()
++    rec._management_default("4")
++    assert not ip.main and len(ip.replacements()) == 2
++    assert all(r.get("gateway") == "172.30.0.254" for r in ip.routes if r["dst"] == "default")
++
++
++@pytest.mark.parametrize("snapshot", [(1, "[]", "error"), (0, "not json", ""),
++                                      (0, "{}", ""), (0, '[null]', ""), (0, '[{}]', ""),
++                                      (0, "[]", "warning")])
++def test_bad_snapshot_preserves_old_refresh(trial, snapshot):
++    rec, ip = trial
++    rec._management_default("4")
++    ip.calls.clear()
++    ip.snapshot = snapshot
++    rec._management_default("4")
++    assert len(ip.replacements()) == 3
++
++
++def test_unexpected_route_attributes_do_not_suppress_repair(trial):
++    rec, ip = trial
++    rec._management_default("4")
++    for r in ip.routes:
++        r["metric"] = 123
++    ip.calls.clear()
++    rec._management_default("4")
++    assert len(ip.replacements()) == 3
++
++
++def test_ipv6_correct_routes_and_repair(trial):
++    rec, ip = trial
++    ip.local = "fd42:30:246::2"
++    ip.prefix = "fd42:30:246::/64"
++    ip.main = [{"dst": "default", "dev": "eth0", "gateway": "fd42:30:246::1", "protocol": "ra"}]
++    rec._management_default("6")
++    assert len(ip.replacements()) == 3
++    assert all(r["metric"] == 1024 and r["pref"] == "medium" for r in ip.routes)
++    ip.calls.clear()
++    rec._management_default("6")
++    assert not ip.replacements()
++    assert [c[3:] for c in ip.calls if c[1] == "-j" and c[3:5] == ["route", "show"]] == [["route", "show", "table", "all", "dev", "eth0"]]
++    del ip.routes[0]
++    ip.calls.clear()
++    rec._management_default("6")
++    assert len(ip.replacements()) == 1
++
++
++def test_no_gateway_keeps_original_discovery_path(trial):
++    rec, ip = trial
++    ip.main = []
++    for _ in range(2):
++        rec._management_default("4")
++    assert not ip.replacements()
++    assert all(c[3:] == ["route", "show", "default", "table", "main"] for c in ip.calls)
+diff --git a/tests/test_observability.py b/tests/test_observability.py
+index 1bddf45..8ad371d 100644
+--- a/tests/test_observability.py
++++ b/tests/test_observability.py
+@@ -118,6 +118,91 @@ def test_link_watch(tmp_path):
+     assert "LINK_UP" in (state / logbus.BUFFER).read_text()
+ 
+ 
++
++def test_link_watch_reuses_only_paths_and_rechecks_recreated_interface(tmp_path, monkeypatch):
++    ev, sys_net, state, _ = _events(tmp_path)
++    name = "GigabitEthernet1"
++    port = sys_net / "eth1"
++    carrier = port / "carrier"
++    exists = Path.exists
++    checks = []
++
++    def count_exists(path):
++        if path == port:
++            checks.append(path)
++        return exists(path)
++
++    monkeypatch.setattr(Path, "exists", count_exists)
++    mapping = {name: ("eth1", True)}
++    ev.watch_links(mapping)
++    cached = ev._link_paths[name]
++    ev.watch_links(dict(mapping))
++    assert ev._link_paths[name] is cached and checks == []
++    carrier.write_text("0")
++    ev.watch_links(mapping)
++    assert ev.links[name] == (True, False)
++    assert [m for m, _ in _sent(state)] == ["LINK_DOWN", "PROTO_DOWN"]
++    carrier.unlink()
++    port.rmdir()
++    ev.watch_links(mapping)
++    assert checks == [port] and ev.links[name] == (True, False)
++    port.mkdir()
++    carrier.write_text("1")
++    ev.watch_links(mapping)
++    assert ev._link_paths[name] is cached
++    assert ev.links[name] == (True, True)
++    assert [m for m, _ in _sent(state)] == ["LINK_DOWN", "PROTO_DOWN", "LINK_UP", "PROTO_UP"]
++
++
++def test_link_watch_missing_carrier_admin_down_remap_and_cache_eviction(tmp_path):
++    ev, sys_net, state, _ = _events(tmp_path)
++    name = "GigabitEthernet1"
++    port = sys_net / "eth1"
++    ev.watch_links({name: ("eth1", True)})
++    (port / "carrier").unlink()  # present interface, unavailable carrier means down
++    ev.watch_links({name: ("eth1", True)})
++    assert ev.links[name] == (True, False)
++    ev.watch_links({name: ("eth1", False)})
++    assert ev.links[name] == (False, False)
++    ev.pending_up.add(name)
++    ev.watch_links({name: ("eth9", True)})  # absent interface: pending state preserved
++    assert name in ev.pending_up and ev.links[name] == (False, False)
++    assert ev._link_paths[name][0] == "eth9"
++    (sys_net / "eth9").mkdir()
++    (sys_net / "eth9" / "carrier").write_text("1")
++    ev.watch_links({name: ("eth9", True)})
++    assert ev.links[name] == (True, True) and name not in ev.pending_up
++    events, _ = logbus.read_journal(state, 0)
++    assert [e["mnemonic"] for e in events] == ["LINK_DOWN", "PROTO_DOWN", "LINK_UP", "PROTO_UP"]
++    assert events[-2]["obj"] == {"if": name, "admin": True}
++    ev.watch_links({})
++    assert name not in ev.links and name not in ev._link_paths
++
++
++def test_link_watch_carrier_read_error_preserves_present_and_missing_behavior(tmp_path, monkeypatch):
++    ev, sys_net, state, _ = _events(tmp_path)
++    name = "GigabitEthernet1"
++    port = sys_net / "eth1"
++    carrier = port / "carrier"
++    ev.watch_links({name: ("eth1", True)})
++    read = Path.read_text
++
++    def unavailable(path, *args, **kwargs):
++        if path == carrier:
++            raise PermissionError("simulated carrier read failure")
++        return read(path, *args, **kwargs)
++
++    monkeypatch.setattr(Path, "read_text", unavailable)
++    ev.watch_links({name: ("eth1", True)})
++    assert ev.links[name] == (True, False)
++    assert [m for m, _ in _sent(state)] == ["LINK_DOWN", "PROTO_DOWN"]
++    (port / "carrier").unlink()
++    port.rmdir()
++    ev.pending_up.add(name)
++    ev.watch_links({name: ("eth1", True)})
++    assert name in ev.pending_up and ev.links[name] == (True, False)
++
++
+ def test_sshd_logins(tmp_path):
+     ev, _, state, _ = _events(tmp_path)
+     log = tmp_path / "sshd.log"
+@@ -157,6 +242,73 @@ def test_routing_adjacencies(tmp_path):
+         ("BGP_ADJ", "BGP neighbor 10.12.0.2 (AS 65002, vrf default) is down: Interface down")]
+ 
+ 
++def test_ospfv2_profile_queries_only_enabled_protocol(tmp_path):
++    ev, _, state, clock = _events(tmp_path)
++    commands = []
++    key = "show ip ospf vrf all neighbor json"
++    data = {"default": {"neighbors": {"2.2.2.2": [{"ifaceName": "eth1", "nbrState": "Full/-"}]}}}
++
++    def query(cmd):
++        commands.append(cmd)
++        return data if cmd == key else None
++
++    ev.frr_json = query
++    names = {"eth1": "GigabitEthernet1"}.get
++    ev.watch_routing({"default": 1}, names, frr_profile="ospfv2")
++    data["default"]["neighbors"].clear()
++    clock.t += 3
++    ev.watch_routing({"default": 1}, names, frr_profile="ospfv2")
++    assert commands == [key, key]
++    assert _sent(state) == [
++        ("OSPF_ADJ", "OSPF 1 neighbor 2.2.2.2 on GigabitEthernet1 is FULL (was DOWN)"),
++        ("OSPF_ADJ", "OSPF 1 neighbor 2.2.2.2 on GigabitEthernet1 is DOWN (was FULL)")]
++
++
++def test_bgp_profile_queries_only_enabled_protocol(tmp_path):
++    ev, _, state, clock = _events(tmp_path)
++    commands = []
++    summary = "show bgp vrf all summary json"
++    details = "show bgp vrf default neighbors 10.12.0.2 json"
++    peer = {"state": "Established", "remoteAs": 65002}
++    data = {summary: {"default": {"ipv4Unicast": {"peers": {"10.12.0.2": peer}}}},
++            details: {"10.12.0.2": {"lastResetDueTo": "Interface down"}}}
++
++    def query(cmd):
++        commands.append(cmd)
++        return data.get(cmd)
++
++    ev.frr_json = query
++    names = {"eth1": "GigabitEthernet1"}.get
++    ev.watch_routing({}, names, frr_profile="bgp")
++    peer["state"] = "Active"
++    clock.t += 3
++    ev.watch_routing({}, names, frr_profile="bgp")
++    assert commands == [summary, summary, details]
++    assert _sent(state) == [
++        ("BGP_ADJ", "BGP neighbor 10.12.0.2 (AS 65002, vrf default) is up"),
++        ("BGP_ADJ", "BGP neighbor 10.12.0.2 (AS 65002, vrf default) is down: Interface down")]
++
++
++def test_mixed_profile_queries_both_enabled_protocols(tmp_path):
++    ev, _, state, clock = _events(tmp_path)
++    commands = []
++    ospf = "show ip ospf vrf all neighbor json"
++    bgp = "show bgp vrf all summary json"
++    data = {ospf: {"default": {"neighbors": {"2.2.2.2": [{"ifaceName": "eth1", "nbrState": "Full/-"}]}}},
++            bgp: {"default": {"ipv4Unicast": {"peers": {"10.12.0.2": {"state": "Established", "remoteAs": 65002}}}}}}
++
++    def query(cmd):
++        commands.append(cmd)
++        return data.get(cmd)
++
++    ev.frr_json = query
++    ev.watch_routing({"default": 1}, {"eth1": "GigabitEthernet1"}.get, frr_profile="ospfv2-bgp")
++    assert commands == [ospf, bgp]
++    assert _sent(state) == [
++        ("OSPF_ADJ", "OSPF 1 neighbor 2.2.2.2 on GigabitEthernet1 is FULL (was DOWN)"),
++        ("BGP_ADJ", "BGP neighbor 10.12.0.2 (AS 65002, vrf default) is up")]
++
++
+ def test_drain_filters_by_level_and_buffers_once(tmp_path):
+     ev, _, state, _ = _events(tmp_path)
+     sent = []
+diff --git a/tests/test_state_publication.py b/tests/test_state_publication.py
+new file mode 100644
+index 0000000..de1087c
+--- /dev/null
++++ b/tests/test_state_publication.py
+@@ -0,0 +1,47 @@
++"""State publication keeps payload and mode, without rewriting unchanged snapshots."""
++import json
++import stat
++
++from capeos.daemon import Reconciler
++
++
++def test_publish_unchanged_state_keeps_file_and_changed_state_is_atomic(tmp_path):
++    rec = Reconciler('bolt', tmp_path / 'frr', tmp_path / 'reload', tmp_path, apply=False)
++    rec.run_dir = tmp_path
++    name = 'dhcp-client.json'
++    path = tmp_path / name
++    rec._publish(name, {'leases': []})
++    before = path.stat()
++    assert stat.S_IMODE(before.st_mode) == 0o644
++    rec._publish(name, {'leases': []})
++    after = path.stat()
++    assert (before.st_ino, before.st_mtime_ns) == (after.st_ino, after.st_mtime_ns)
++    rec._publish(name, {'leases': ['new']})
++    assert json.loads(path.read_text()) == {'leases': ['new']}
++    assert path.stat().st_ino != after.st_ino
++    assert stat.S_IMODE(path.stat().st_mode) == 0o644
++    assert not (tmp_path / (name + '.tmp')).exists()
++
++
++def test_publish_repairs_missing_damaged_or_wrong_mode_snapshot(tmp_path):
++    rec = Reconciler('bolt', tmp_path / 'frr', tmp_path / 'reload', tmp_path, apply=False)
++    rec.run_dir = tmp_path
++    name = 'dhcp6-client.json'
++    path = tmp_path / name
++    for damage in ('missing', 'bad-utf8', 'wrong-mode'):
++        rec._publish(name, {})
++        if damage == 'missing': path.unlink()
++        elif damage == 'bad-utf8': path.write_bytes(b'\xff')
++        else: path.chmod(0o600)
++        rec._publish(name, {})
++        assert path.read_text() == '{}'
++        assert stat.S_IMODE(path.stat().st_mode) == 0o644
++
++
++def test_empty_client_publishers_use_same_state_path(tmp_path):
++    rec = Reconciler('bolt', tmp_path / 'frr', tmp_path / 'reload', tmp_path, apply=False)
++    rec.run_dir = tmp_path
++    rec.publish_clients()
++    rec.publish_clients6()
++    for name in ('dhcp-client.json', 'dhcp6-client.json'):
++        assert json.loads((tmp_path / name).read_text()) == {}
