@@ -5,7 +5,7 @@ Based on Kiri v0.2.2, commit `686bffa5f38ba6ecc3d086c36ec7148cd7fb976a`. Upstrea
 | File | Change |
 |---|---|
 | `MODIFICATIONS.md` | Modification and upstream-base notice. |
-| `README.md` | Source-only fork purpose, build and measured tests. |
+| `README.md` | Purpose of this modified version, build, run and test results. |
 | `brand/icon/kiri-app-icon-windows.svg` | Neutral replacement for an upstream-branded source build asset. |
 | `brand/icon/kiri-app-icon.svg` | Neutral replacement for an upstream-branded source build asset. |
 | `brand/icon/png/kiri-app-icon-1024.png` | Neutral replacement for an upstream-branded source build asset. |
@@ -37,7 +37,7 @@ Based on Kiri v0.2.2, commit `686bffa5f38ba6ecc3d086c36ec7148cd7fb976a`. Upstrea
 | `crates/kiri/src/daemon/engine.rs` | Direct-link lifecycle and per-container health-monitor scoping. |
 | `crates/kiri/src/daemon/network.rs` | Addressless networks, MTU, direct-link IPAM identities, opt-in small identity blocks for addressless segments, and reserved host range. |
 | `crates/kiri/src/guest.rs` | Set guest-only THP madvise policy. |
-| `guest/kernel/SOURCE_OFFER.md` | Fork-specific source-only kernel notice. |
+| `guest/kernel/SOURCE_OFFER.md` | Kernel source notice for this modified version. |
 | `guest/kernel/build.sh` | Apply separate lab kernel configuration. |
 | `guest/kernel/maclab.config` | Add VLAN filtering, MPLS, ethtool netlink, IPv4 multipath and SRv6. |
 | `scripts/ci/kernel-source.sh` | Include the lab config in the corresponding kernel source archive. |
